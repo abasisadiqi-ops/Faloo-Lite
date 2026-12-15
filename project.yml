@@ -1,0 +1,28 @@
+name: FalooLite
+options:
+  deploymentTarget:
+    iOS: "17.0"
+settings:
+  base:
+    MARKETING_VERSION: "0.1"
+    CURRENT_PROJECT_VERSION: "1"
+    SWIFT_VERSION: "5.0"
+    TARGETED_DEVICE_FAMILY: "1"
+targets:
+  FalooLite:
+    type: application
+    platform: iOS
+    sources: [Sources/FalooLite]
+    info:
+      path: Info.plist
+      properties:
+        CFBundleDisplayName: Faʿloo Lite
+        CFBundleShortVersionString: $(MARKETING_VERSION)
+        CFBundleVersion: $(CURRENT_PROJECT_VERSION)
+        NSMicrophoneUsageDescription: Faʿloo Lite records your voice so that you can hear it back.
+        UILaunchScreen: {}
+        UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: io.github.abasisadiqiops.falooLite
+        CODE_SIGNING_ALLOWED: "NO"
