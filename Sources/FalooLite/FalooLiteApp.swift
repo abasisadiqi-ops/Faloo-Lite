@@ -2,14 +2,22 @@ import SwiftUI
 
 @main
 struct FalooLiteApp: App {
+    @State private var store = ModelStore()
+    @State private var check = ModelCheck()
+
     var body: some Scene {
         WindowGroup {
-            ContentView()
+            TabView {
+                VoiceView()
+                    .tabItem { Label("Voice", systemImage: "waveform") }
+                ModelCheckView(store: store, check: check)
+                    .tabItem { Label("Model", systemImage: "cpu") }
+            }
         }
     }
 }
 
-struct ContentView: View {
+struct VoiceView: View {
     @State private var recorder = Recorder()
 
     var body: some View {

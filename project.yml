@@ -4,7 +4,7 @@ options:
     iOS: "17.0"
 settings:
   base:
-    MARKETING_VERSION: "0.1"
+    MARKETING_VERSION: "0.2"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
@@ -13,6 +13,9 @@ targets:
     type: application
     platform: iOS
     sources: [Sources/FalooLite]
+    dependencies:
+      - framework: Frameworks/llama.xcframework
+        embed: true
     info:
       path: Info.plist
       properties:

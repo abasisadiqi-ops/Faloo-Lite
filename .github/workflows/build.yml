@@ -1,4 +1,4 @@
-# Builds the iOS app as an unsigned .ipa (SideStore signs it on the phone) on a macOS runner.
+# Builds the iOS app as .ipa files (SideStore signs them on the phone) on a macOS runner.
 name: Build
 on:
   push:
@@ -13,6 +13,8 @@ concurrency:
 env:
   XCODEGEN_VERSION: 2.49.1
   XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
+  LLAMA_BUILD: b13360
+  LLAMA_XCFRAMEWORK_SHA256: de917afffbcc0d826ebd49b0dd98c46dd5395fbcfda13f0d1d3b42fd2c1e4980
 jobs:
   build:
     runs-on: macos-15-intel
@@ -23,6 +25,13 @@ jobs:
           persist-credentials: false
       - name: Show Xcode
         run: xcodebuild -version
+      - name: Fetch llama.cpp
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/llama.zip" "https://github.com/ggml-org/llama.cpp/releases/download/$LLAMA_BUILD/llama-$LLAMA_BUILD-xcframework.zip"
+          echo "$LLAMA_XCFRAMEWORK_SHA256  $RUNNER_TEMP/llama.zip" | shasum -a 256 -c -
+          unzip -q "$RUNNER_TEMP/llama.zip" -d "$RUNNER_TEMP/llama"
+          mkdir -p Frameworks
+          mv "$RUNNER_TEMP/llama/build-apple/llama.xcframework" Frameworks/
       - name: Generate the Xcode project
         run: |
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
@@ -34,15 +43,22 @@ jobs:
           xcodebuild -project FalooLite.xcodeproj -scheme FalooLite -configuration Release \
             -sdk iphoneos -destination 'generic/platform=iOS' -derivedDataPath build \
             CURRENT_PROJECT_VERSION=${{ github.run_number }} CODE_SIGNING_ALLOWED=NO build
-      - name: Package the .ipa
+      - name: Package the .ipa files
         run: |
           mkdir -p ipa/Payload
           cp -R build/Build/Products/Release-iphoneos/FalooLite.app ipa/Payload/
           (cd ipa && zip -qry ../FalooLite.ipa Payload)
-          ls -l FalooLite.ipa
+          # A second copy, signed ad hoc with the increased-memory entitlement, which SideStore keeps if the account allows it.
+          codesign --force --sign - --timestamp=none ipa/Payload/FalooLite.app/Frameworks/llama.framework
+          codesign --force --sign - --timestamp=none --entitlements Config/memory.entitlements ipa/Payload/FalooLite.app
+          codesign -d --entitlements - ipa/Payload/FalooLite.app
+          (cd ipa && zip -qry ../FalooLite-memory.ipa Payload)
+          ls -l *.ipa
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: faloo-lite-${{ github.run_number }}-${{ github.sha }}
-          path: FalooLite.ipa
+          path: |
+            FalooLite.ipa
+            FalooLite-memory.ipa
           retention-days: 14
           if-no-files-found: error

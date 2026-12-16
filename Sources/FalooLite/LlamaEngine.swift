@@ -1,0 +1,358 @@
+import Foundation
+import llama
+
+struct LoadReport: Sendable {
+    var description: String
+    var fileBytes: UInt64
+    var parameters: UInt64
+    var gpu: Bool
+    var milliseconds: Double
+    var footprintBefore: UInt64
+    var footprintAfter: UInt64
+    var availableAfter: UInt64
+    var thinkingTemplate: Bool
+    var systemInfo: String
+}
+
+struct BenchReport: Sendable {
+    var promptTokens: Int
+    var prefillMilliseconds: Double
+    var firstTokenMilliseconds: Double
+    var generatedTokens: Int
+    var generationMilliseconds: Double
+    var peakFootprint: UInt64
+    var minimumAvailable: UInt64
+
+    var prefillPerSecond: Double { Double(promptTokens) / (prefillMilliseconds / 1000) }
+    var generationPerSecond: Double { Double(max(generatedTokens - 1, 0)) / (generationMilliseconds / 1000) }
+}
+
+struct ReplyStats: Sendable {
+    var promptTokens: Int
+    var firstTokenMilliseconds: Double
+    var generatedTokens: Int
+    var tokensPerSecond: Double
+}
+
+struct ChatTurn: Sendable {
+    var fromLearner: Bool
+    var text: String
+}
+
+enum ReplyEvent: Sendable {
+    /// The whole reply so far.
+    case text(String)
+    case finished(ReplyStats)
+    case failed(String)
+}
+
+enum EngineError: LocalizedError {
+    case notLoaded
+    case loadFailed
+    case contextFailed
+    case batchFull(Int32)
+    case decodeFailed(Int32)
+    case tokenizeFailed
+
+    var errorDescription: String? {
+        switch self {
+        case .notLoaded: return "No model is loaded"
+        case .loadFailed: return "The model file could not be loaded"
+        case .contextFailed: return "The model loaded, but its working memory could not be set up"
+        case .batchFull(let code): return "The batch could not take another token (\(code))"
+        case .decodeFailed(let code): return "The model stopped with an error (\(code))"
+        case .tokenizeFailed: return "The text could not be split into tokens"
+        }
+    }
+}
+
+/// Runs one GGUF model with llama.cpp, off the main thread.
+actor LlamaEngine {
+    private var model: OpaquePointer?
+    private var context: OpaquePointer?
+    private var vocab: OpaquePointer?
+    private var batch: OpaquePointer?
+    private var sampler: UnsafeMutablePointer<llama_sampler>?
+    private var thinkingTemplate = false
+
+    private static let chunk = 512
+    private static let contextLength: UInt32 = 4096
+    private static let maxReplyTokens = 256
+
+    init() {
+        llama_backend_init()
+    }
+
+    // MARK: Loading
+
+    func load(path: String, gpu: Bool) throws -> LoadReport {
+        unload()
+        let before = DeviceMemory.footprint()
+        let clock = ContinuousClock()
+        let start = clock.now
+
+        var modelParams = llama_model_default_params()
+        modelParams.n_gpu_layers = gpu ? -1 : 0
+        guard let model = llama_model_load_from_file(path, modelParams) else { throw EngineError.loadFailed }
+
+        let threads = Int32(max(1, min(4, ProcessInfo.processInfo.activeProcessorCount - 2)))
+        var contextParams = llama_context_default_params()
+        contextParams.n_ctx = Self.contextLength
+        contextParams.n_batch = UInt32(Self.chunk)
+        contextParams.n_ubatch = UInt32(Self.chunk)
+        contextParams.n_threads = threads
+        contextParams.n_threads_batch = threads
+        guard let context = llama_init_from_model(model, contextParams) else {
+            llama_model_free(model)
+            throw EngineError.contextFailed
+        }
+
+        let chain = llama_sampler_chain_init(llama_sampler_chain_default_params())
+        llama_sampler_chain_add(chain, llama_sampler_init_top_k(20))
+        llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.8, 1))
+        llama_sampler_chain_add(chain, llama_sampler_init_temp(0.7))
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(169))
+
+        self.model = model
+        self.context = context
+        self.vocab = llama_model_get_vocab(model)
+        self.batch = llama_batch_ext_init(context)
+        self.sampler = chain
+        if let template = llama_model_chat_template(model, nil) {
+            thinkingTemplate = String(cString: template).contains("<think>")
+        } else {
+            thinkingTemplate = false
+        }
+        let elapsed = clock.now - start
+
+        let descriptionCapacity = 256
+        var buffer = [CChar](repeating: 0, count: descriptionCapacity)
+        let length = llama_model_desc(model, &buffer, descriptionCapacity)
+        let description = String(decoding: buffer.prefix(Int(max(length, 0))).map { UInt8(bitPattern: $0) }, as: UTF8.self)
+
+        return LoadReport(
+            description: description,
+            fileBytes: llama_model_size(model),
+            parameters: llama_model_n_params(model),
+            gpu: gpu,
+            milliseconds: elapsed.milliseconds,
+            footprintBefore: before,
+            footprintAfter: DeviceMemory.footprint(),
+            availableAfter: DeviceMemory.available(),
+            thinkingTemplate: thinkingTemplate,
+            systemInfo: String(cString: llama_print_system_info()))
+    }
+
+    func unload() {
+        if let sampler { llama_sampler_free(sampler) }
+        if let batch { llama_batch_ext_free(batch) }
+        if let context { llama_free(context) }
+        if let model { llama_model_free(model) }
+        sampler = nil
+        batch = nil
+        context = nil
+        vocab = nil
+        model = nil
+    }
+
+    // MARK: Speed test
+
+    /// Reads a prompt of `promptTokens` tokens, about the size of a real turn with memory and
+    /// recent history, then generates `generate` tokens. Token content does not affect speed.
+    func bench(promptTokens: Int = 1024, generate: Int = 64) throws -> BenchReport {
+        guard let context, let sampler, let vocab else { throw EngineError.notLoaded }
+        clearMemory()
+        llama_sampler_reset(sampler)
+        let span = max(Int(llama_vocab_n_tokens(vocab)) - 2000, 1)
+        let prompt = (0..<promptTokens).map { llama_token(1000 + $0 % span) }
+
+        var peak = DeviceMemory.footprint()
+        var lowest = DeviceMemory.available()
+        func sampleMemory() {
+            peak = max(peak, DeviceMemory.footprint())
+            lowest = min(lowest, DeviceMemory.available())
+        }
+
+        let clock = ContinuousClock()
+        let start = clock.now
+        try decode(prompt, from: 0)
+        llama_synchronize(context)
+        let prefill = clock.now - start
+        sampleMemory()
+
+        var token = llama_sampler_sample(sampler, context, -1)
+        let firstToken = clock.now - start
+        let generationStart = clock.now
+        var produced = 1
+        var position = Int32(promptTokens)
+        while produced < generate {
+            try decode([token], from: position)
+            position += 1
+            token = llama_sampler_sample(sampler, context, -1)
+            produced += 1
+            if produced % 16 == 0 { sampleMemory() }
+        }
+        llama_synchronize(context)
+        let generation = clock.now - generationStart
+        sampleMemory()
+        clearMemory()
+
+        return BenchReport(
+            promptTokens: promptTokens,
+            prefillMilliseconds: prefill.milliseconds,
+            firstTokenMilliseconds: firstToken.milliseconds,
+            generatedTokens: produced,
+            generationMilliseconds: generation.milliseconds,
+            peakFootprint: peak,
+            minimumAvailable: lowest)
+    }
+
+    // MARK: Conversation
+
+    nonisolated func reply(system: String, turns: [ChatTurn]) -> AsyncStream<ReplyEvent> {
+        AsyncStream { continuation in
+            let task = Task { await self.generate(system: system, turns: turns, into: continuation) }
+            continuation.onTermination = { _ in task.cancel() }
+        }
+    }
+
+    private func generate(system: String, turns: [ChatTurn], into continuation: AsyncStream<ReplyEvent>.Continuation) {
+        defer { continuation.finish() }
+        guard let context, let sampler, let vocab else {
+            continuation.yield(.failed(EngineError.notLoaded.localizedDescription))
+            return
+        }
+        do {
+            var kept = turns
+            var tokens = try tokenize(prompt(system: system, turns: kept))
+            while tokens.count > Int(Self.contextLength) - Self.maxReplyTokens - 64, kept.count > 1 {
+                kept.removeFirst()
+                tokens = try tokenize(prompt(system: system, turns: kept))
+            }
+            clearMemory()
+            llama_sampler_reset(sampler)
+
+            let clock = ContinuousClock()
+            let start = clock.now
+            try decode(tokens, from: 0)
+            var position = Int32(tokens.count)
+            var firstTokenAt: ContinuousClock.Instant?
+            var generated = 0
+            var pending: [UInt8] = []
+            var raw = ""
+
+            while generated < Self.maxReplyTokens && !Task.isCancelled {
+                let token = llama_sampler_sample(sampler, context, -1)
+                if llama_vocab_is_eog(vocab, token) { break }
+                generated += 1
+                if firstTokenAt == nil { firstTokenAt = clock.now }
+                pending += piece(token)
+                if let text = String(bytes: pending, encoding: .utf8) {
+                    raw += text
+                    pending.removeAll()
+                } else if pending.count > 8 {
+                    raw += String(decoding: pending, as: UTF8.self)
+                    pending.removeAll()
+                }
+                if let end = raw.range(of: "<|im_end|>") {
+                    raw = String(raw[..<end.lowerBound])
+                    break
+                }
+                continuation.yield(.text(Self.visible(raw)))
+                try decode([token], from: position)
+                position += 1
+            }
+            continuation.yield(.text(Self.visible(raw)))
+
+            let end = clock.now
+            let first = firstTokenAt ?? end
+            let speaking = (end - first).milliseconds
+            continuation.yield(.finished(ReplyStats(
+                promptTokens: tokens.count,
+                firstTokenMilliseconds: (first - start).milliseconds,
+                generatedTokens: generated,
+                tokensPerSecond: speaking > 0 ? Double(max(generated - 1, 0)) / (speaking / 1000) : 0)))
+        } catch {
+            continuation.yield(.failed(error.localizedDescription))
+        }
+    }
+
+    /// Qwen-style chat format. When the model's template has a thinking block, an empty one
+    /// is supplied so that the model answers at once.
+    private func prompt(system: String, turns: [ChatTurn]) -> String {
+        var text = "<|im_start|>system\n\(system)<|im_end|>\n"
+        for turn in turns {
+            text += "<|im_start|>\(turn.fromLearner ? "user" : "assistant")\n\(turn.text)<|im_end|>\n"
+        }
+        text += "<|im_start|>assistant\n"
+        if thinkingTemplate { text += "<think>\n\n</think>\n\n" }
+        return text
+    }
+
+    /// The reply without any thinking block the model may still produce.
+    private static func visible(_ raw: String) -> String {
+        var text = raw
+        while let open = text.range(of: "<think>") {
+            if let close = text.range(of: "</think>", range: open.upperBound..<text.endIndex) {
+                text.removeSubrange(open.lowerBound..<close.upperBound)
+            } else {
+                text.removeSubrange(open.lowerBound..<text.endIndex)
+            }
+        }
+        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    // MARK: llama.cpp helpers
+
+    private func clearMemory() {
+        if let context { llama_memory_clear(llama_get_memory(context), true) }
+    }
+
+    /// Feeds tokens in pieces of `chunk`, asking for logits only for the last token.
+    private func decode(_ tokens: [llama_token], from start: Int32) throws {
+        guard let context, let batch else { throw EngineError.notLoaded }
+        var index = 0
+        while index < tokens.count {
+            let end = min(index + Self.chunk, tokens.count)
+            llama_batch_ext_clear(batch)
+            for position in index..<end {
+                let slot = llama_batch_ext_add_token(batch, 0, tokens[position])
+                guard slot >= 0 else { throw EngineError.batchFull(slot) }
+                var pos = start + Int32(position)
+                llama_batch_ext_set_pos(batch, slot, &pos)
+                llama_batch_ext_set_output_logits(batch, slot, position == tokens.count - 1)
+            }
+            let result = llama_process(context, LLAMA_PROCESS_TYPE_DECODE, batch)
+            guard result == 0 else { throw EngineError.decodeFailed(result) }
+            index = end
+        }
+    }
+
+    private func tokenize(_ text: String) throws -> [llama_token] {
+        guard let vocab else { throw EngineError.notLoaded }
+        let length = Int32(text.utf8.count)
+        var capacity = length + 8
+        var tokens = [llama_token](repeating: 0, count: Int(capacity))
+        var count = llama_tokenize(vocab, text, length, &tokens, capacity, true, true)
+        if count < 0 {
+            capacity = -count
+            tokens = [llama_token](repeating: 0, count: Int(capacity))
+            count = llama_tokenize(vocab, text, length, &tokens, capacity, true, true)
+        }
+        guard count >= 0 else { throw EngineError.tokenizeFailed }
+        return Array(tokens.prefix(Int(count)))
+    }
+
+    private func piece(_ token: llama_token) -> [UInt8] {
+        guard let vocab else { return [] }
+        var capacity: Int32 = 64
+        var buffer = [CChar](repeating: 0, count: Int(capacity))
+        var count = llama_token_to_piece(vocab, token, &buffer, capacity, 0, false)
+        if count < 0 {
+            capacity = -count
+            buffer = [CChar](repeating: 0, count: Int(capacity))
+            count = llama_token_to_piece(vocab, token, &buffer, capacity, 0, false)
+        }
+        return buffer.prefix(Int(max(count, 0))).map { UInt8(bitPattern: $0) }
+    }
+}

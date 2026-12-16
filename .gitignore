@@ -4,3 +4,4 @@ ipa/
 *.ipa
 .DS_Store
 Info.plist
+Frameworks/
