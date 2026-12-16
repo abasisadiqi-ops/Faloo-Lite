@@ -1,10 +1,10 @@
-// End-to-end check of OrtBridge.c with the real speech models, run on the build machine (macOS).
+// End-to-end check of OrtBridge.c with the real speech models, run in CI on Linux.
 // The voice says the first test sentence; the audio is resampled to 16 kHz and the recogniser
 // writes it down; the check passes if the transcript is close to the sentence.
 //
 //   speech_check mgvoca.onnx model.int8.onnx labels.txt speech-case.txt
 //
-// speech-case.txt (written by Tests/MalagasyText) holds the token ids, the stress ids and the text.
+// speech-case.txt holds the token ids, the stress ids and the text, one line each.
 #include <ctype.h>
 #include <stdio.h>
 #include <stdlib.h>

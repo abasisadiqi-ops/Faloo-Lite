@@ -16,9 +16,9 @@ targets:
     dependencies:
       - framework: Frameworks/llama.xcframework
         embed: true
-      # ONNX Runtime for the speech models: a static framework, linked into the app.
+      # ONNX Runtime for the speech models. CI sets embed to true if the framework is dynamic.
       - framework: Frameworks/onnxruntime/onnxruntime.xcframework
-        embed: false
+        embed: false # onnxruntime
       - sdk: Network.framework
       - sdk: Security.framework
       - sdk: SystemConfiguration.framework
