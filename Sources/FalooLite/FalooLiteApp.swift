@@ -1,18 +1,27 @@
 import SwiftUI
 
+enum AppTab: Hashable {
+    case talk
+    case lab
+}
+
 @main
 struct FalooLiteApp: App {
     @State private var store = ModelStore()
     @State private var check = ModelCheck()
+    @State private var selectedTab: AppTab = .talk
 
     var body: some Scene {
         WindowGroup {
-            TabView {
-                VoiceView()
-                    .tabItem { Label("Voice", systemImage: "waveform") }
+            TabView(selection: $selectedTab) {
+                TalkView(store: store, check: check, openLab: { selectedTab = .lab })
+                    .tabItem { Label("Talk", systemImage: "waveform") }
+                    .tag(AppTab.talk)
                 ModelCheckView(store: store, check: check)
-                    .tabItem { Label("Model", systemImage: "cpu") }
+                    .tabItem { Label("Lab", systemImage: "slider.horizontal.3") }
+                    .tag(AppTab.lab)
             }
+            .fontDesign(.rounded)
         }
     }
 }
@@ -34,6 +43,8 @@ struct VoiceView: View {
                 .disabled(!recorder.hasTake || recorder.phase != .idle)
         }
         .padding()
+        .navigationTitle("Audio probe")
+        .navigationBarTitleDisplayMode(.inline)
     }
 
     private var status: String {

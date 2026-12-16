@@ -262,12 +262,16 @@ final class CaptureBuffer: @unchecked Sendable {
             var sum: Float = 0
             for index in analysed..<(analysed + Self.frame) { sum += samples[index] * samples[index] }
             let decibels = 20 * log10(max((sum / Float(Self.frame)).squareRoot(), 0.000_001))
-            if !hasFloor {
-                floor = decibels
+            // Ignore digital-zero buffers so initial iOS silence does not collapse the adaptive floor.
+            let validFloorSample = decibels > -90
+            let clamped = max(decibels, -72)
+            if !hasFloor && validFloorSample {
+                floor = clamped
                 hasFloor = true
             }
             activity.seconds += frameSeconds
-            let speech = decibels > max(floor + margin, Self.quietest)
+            let currentFloor = hasFloor ? floor : -72
+            let speech = decibels > max(currentFloor + margin, Self.quietest)
             if speech {
                 activity.speechSeconds += frameSeconds
                 activity.silenceSeconds = 0
@@ -275,8 +279,10 @@ final class CaptureBuffer: @unchecked Sendable {
                 lastSpeech = analysed + Self.frame
             } else {
                 activity.silenceSeconds += frameSeconds
-                // The floor drops at once to a quieter frame and rises slowly towards louder ones.
-                floor = decibels < floor ? decibels : floor + (decibels - floor) * 0.01
+                if validFloorSample {
+                    // The floor drops towards quieter room frames (clamped at -72 dBFS) and rises slowly.
+                    floor = clamped < floor ? clamped : floor + (clamped - floor) * 0.01
+                }
             }
             recent[recentIndex] = speech
             recentIndex = (recentIndex + 1) % recent.count
@@ -323,13 +329,14 @@ final class CaptureBuffer: @unchecked Sendable {
         analyse()
     }
 
-    /// Everything heard, trimmed to the speech with 0.4 s either side if any speech was found, and the
-    /// silence between the end of the speech and now.
-    func finish() -> (samples: [Float], trailingSilence: Double) {
+    /// Everything heard, trimmed to the speech with 0.4 s either side if any speech was found,
+    /// the silence since the speech ended, and whether any speech frame exceeded the threshold.
+    func finish() -> (samples: [Float], trailingSilence: Double, hasSpeech: Bool) {
         lock.lock()
         defer { lock.unlock() }
         var result = samples
         var trailing = 0.0
+        let detected = firstSpeech != nil && lastSpeech != nil
         if let first = firstSpeech, let last = lastSpeech {
             let keep = Int(0.4 * Recogniser.sampleRate)
             result = Array(samples[max(first - keep, 0)..<min(last + keep, samples.count)])
@@ -338,7 +345,7 @@ final class CaptureBuffer: @unchecked Sendable {
         samples = []
         resetAnalysis(keepFloor: true)
         recording = false
-        return (result, trailing)
+        return (result, trailing, detected)
     }
 }
 
@@ -382,7 +389,8 @@ final class AudioIO {
 
     private func activateSession() throws {
         let session = AVAudioSession.sharedInstance()
-        try session.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker, .allowBluetoothA2DP])
+        try session.setCategory(.playAndRecord, mode: .default,
+                                options: [.defaultToSpeaker, .allowBluetooth, .allowBluetoothA2DP])
         try session.setActive(true)
     }
 
@@ -466,15 +474,15 @@ final class AudioIO {
         input = engine
     }
 
-    /// Stops the microphone and returns what it heard at 16 kHz, trimmed to the speech, and the silence
-    /// since the speech ended.
-    func stopListening() -> (samples: [Float], trailingSilence: Double) {
+    /// Stops the microphone and returns what it heard at 16 kHz, trimmed to the speech, the silence
+    /// since the speech ended, and whether speech exceeded the room floor.
+    func stopListening() -> (samples: [Float], trailingSilence: Double, hasSpeech: Bool) {
         if duplex != nil {
-            guard duplexRecording else { return ([], 0) }
+            guard duplexRecording else { return ([], 0, false) }
             duplexRecording = false
             return capture.finish()
         }
-        guard let engine = input else { return ([], 0) }
+        guard let engine = input else { return ([], 0, false) }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         input = nil
@@ -553,8 +561,9 @@ struct SentenceSplitter {
     private var emitted = 0
     /// Longer stretches without an end mark are cut at a comma or a space.
     static let longest = 220
-    /// The first piece of a reply is cut at a comma once it is this long, so the voice starts sooner.
-    static let firstPiece = 24
+    /// The first piece of a reply is cut at a comma once it is this long, so the voice starts sooner
+    /// without chopping short opening clauses in half.
+    static let firstPiece = 42
 
     mutating func reset() {
         taken = 0

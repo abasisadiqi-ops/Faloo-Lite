@@ -32,7 +32,7 @@ struct ProfileView: View {
                     ForEach(profile.memories.reversed()) { memory in
                         VStack(alignment: .leading, spacing: 4) {
                             Text(memory.text)
-                            Text("\(partnerName(memory.partner)) · \(memory.date.formatted(date: .abbreviated, time: .shortened))")
+                            Text("\(partnerName(memory.partner, gender: memory.gender)) · \(memory.date.formatted(date: .abbreviated, time: .shortened))")
                                 .font(.caption)
                                 .foregroundStyle(.secondary)
                         }
@@ -71,8 +71,8 @@ struct ProfileView: View {
         }
     }
 
-    private func partnerName(_ key: String) -> String {
-        check.personas.persona(id: key)?.name(gender: check.voiceIndex) ?? "No persona"
+    private func partnerName(_ key: String, gender: Int?) -> String {
+        check.personas.persona(id: key)?.name(gender: gender ?? check.voiceIndex) ?? "No persona"
     }
 
     /// A binding to one field of this profile, saved as it changes.

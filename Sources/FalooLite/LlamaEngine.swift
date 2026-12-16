@@ -42,18 +42,26 @@ struct ReplyStats: Sendable {
 /// Set from outside the engine to end the reply being written; read between tokens.
 final class StopSignal: @unchecked Sendable {
     private let lock = NSLock()
-    private var value = false
+    private var generation = 0
+    private var stoppedGeneration = 0
 
-    var isSet: Bool {
+    func begin() -> Int {
         lock.lock()
         defer { lock.unlock() }
-        return value
+        generation += 1
+        return generation
     }
 
-    func set(_ newValue: Bool) {
+    func stopCurrent() {
         lock.lock()
-        value = newValue
+        stoppedGeneration = generation
         lock.unlock()
+    }
+
+    func isStopped(generation id: Int) -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return stoppedGeneration >= id
     }
 }
 
@@ -108,7 +116,7 @@ actor LlamaEngine {
 
     private static let chunk = 512
     private static let contextLength: UInt32 = 4096
-    private static let maxReplyTokens = 256
+    static let maxReplyTokens = 256
 
     init() {
         llama_backend_init()
@@ -142,7 +150,7 @@ actor LlamaEngine {
         llama_sampler_chain_add(chain, llama_sampler_init_top_k(20))
         llama_sampler_chain_add(chain, llama_sampler_init_top_p(0.8, 1))
         llama_sampler_chain_add(chain, llama_sampler_init_temp(0.7))
-        llama_sampler_chain_add(chain, llama_sampler_init_dist(169))
+        llama_sampler_chain_add(chain, llama_sampler_init_dist(UInt32.random(in: 1...UInt32.max)))
 
         self.model = model
         self.context = context
@@ -242,10 +250,16 @@ actor LlamaEngine {
 
     // MARK: Conversation
 
-    nonisolated func reply(system: String, turns: [ChatTurn]) -> AsyncStream<ReplyEvent> {
-        stopSignal.set(false)
+    nonisolated func reply(system: String, turns: [ChatTurn],
+                           maxTokens: Int = maxReplyTokens,
+                           maxSentences: Int? = nil) -> AsyncStream<ReplyEvent> {
+        let tokenLimit = max(16, min(maxTokens, Int(Self.contextLength) - 128))
+        let turnID = stopSignal.begin()
         return AsyncStream { continuation in
-            let task = Task { await self.generate(system: system, turns: turns, into: continuation) }
+            let task = Task {
+                await self.generate(system: system, turns: turns, maxTokens: tokenLimit,
+                                    maxSentences: maxSentences, turnID: turnID, into: continuation)
+            }
             continuation.onTermination = { _ in task.cancel() }
         }
     }
@@ -253,10 +267,11 @@ actor LlamaEngine {
     /// Ends the reply being written after the current token. What was written stays in the
     /// conversation and in the model's memory, so the next turn continues from it.
     nonisolated func stopReply() {
-        stopSignal.set(true)
+        stopSignal.stopCurrent()
     }
 
-    private func generate(system: String, turns: [ChatTurn], into continuation: AsyncStream<ReplyEvent>.Continuation) {
+    private func generate(system: String, turns: [ChatTurn], maxTokens: Int, maxSentences: Int?,
+                          turnID: Int, into continuation: AsyncStream<ReplyEvent>.Continuation) {
         defer { continuation.finish() }
         guard let context, let sampler, let vocab else {
             continuation.yield(.failed(EngineError.notLoaded.localizedDescription))
@@ -265,7 +280,7 @@ actor LlamaEngine {
         do {
             guard let learner = turns.last, learner.fromLearner else { throw EngineError.tokenizeFailed }
             let history = Array(turns.dropLast())
-            let limit = Int(Self.contextLength) - Self.maxReplyTokens - 64
+            let limit = Int(Self.contextLength) - maxTokens - 64
             var tokens: [llama_token] = []
             var kept = turns
             var reused = 0
@@ -280,14 +295,20 @@ actor LlamaEngine {
                 tokens = try tokenize(prompt(system: system, turns: kept))
                 while tokens.count > limit, kept.count > 1 {
                     kept.removeFirst()
+                    // Keep the oldest retained turn aligned on a learner turn where possible.
+                    if kept.count > 1, let first = kept.first, !first.fromLearner {
+                        kept.removeFirst()
+                    }
                     tokens = try tokenize(prompt(system: system, turns: kept))
+                }
+                if tokens.count > limit {
+                    tokens = Array(tokens.suffix(limit))
                 }
                 clearMemory()
                 cached = []
             }
             // Until this reply ends cleanly, the memory does not match any conversation.
             forgetConversation(keepTokens: true)
-            llama_sampler_reset(sampler)
 
             let clock = ContinuousClock()
             let start = clock.now
@@ -297,8 +318,14 @@ actor LlamaEngine {
             var generated = 0
             var pending: [UInt8] = []
             var raw = ""
+            var trimmedAtSentenceCap = false
+            var stoppedByUser = false
 
-            while generated < Self.maxReplyTokens && !Task.isCancelled && !stopSignal.isSet {
+            while generated < maxTokens && !Task.isCancelled {
+                if stopSignal.isStopped(generation: turnID) {
+                    stoppedByUser = true
+                    break
+                }
                 let token = llama_sampler_sample(sampler, context, -1)
                 if llama_vocab_is_eog(vocab, token) { break }
                 generated += 1
@@ -315,18 +342,30 @@ actor LlamaEngine {
                     raw = String(raw[..<end.lowerBound])
                     break
                 }
-                continuation.yield(.text(Self.visible(raw)))
+                let shown = Self.visible(raw)
+                if let cap = maxSentences, let capped = Self.trimToSentences(shown, limit: cap) {
+                    raw = capped
+                    trimmedAtSentenceCap = true
+                    continuation.yield(.text(capped))
+                    break
+                }
+                continuation.yield(.text(shown))
                 try decode([token], from: Int32(cached.count))
                 cached.append(token)
             }
+            if stopSignal.isStopped(generation: turnID) { stoppedByUser = true }
             let reply = Self.visible(raw)
             continuation.yield(.text(reply))
-            if !Task.isCancelled {
+            // Keep KV cache only when the cached tokens match the visible reply text cleanly.
+            let rawWasClean = !trimmedAtSentenceCap && !raw.contains("<think>") && !raw.contains("</think>")
+            if !Task.isCancelled && rawWasClean {
                 cachedSystem = system
                 // The full history, as the caller sends it: when the oldest turns were trimmed, the memory
                 // holds the trimmed conversation, and the next turn continues from it.
                 cachedTurns = history + [learner, ChatTurn(fromLearner: false, text: reply)]
                 pendingTail = try tokenize("<|im_end|>\n", special: false)
+            } else {
+                forgetConversation()
             }
 
             let end = clock.now
@@ -338,11 +377,46 @@ actor LlamaEngine {
                 firstTokenMilliseconds: (first - start).milliseconds,
                 generatedTokens: generated,
                 tokensPerSecond: speaking > 0 ? Double(max(generated - 1, 0)) / (speaking / 1000) : 0,
-                stopped: stopSignal.isSet)))
+                stopped: stoppedByUser)))
         } catch {
             forgetConversation()
             continuation.yield(.failed(error.localizedDescription))
         }
+    }
+
+    /// Returns the text trimmed to `limit` completed sentences once the model finishes that many,
+    /// or nil while the reply is still within the sentence budget.
+    private static func trimToSentences(_ text: String, limit: Int) -> String? {
+        guard limit > 0 else { return nil }
+        let chars = Array(text)
+        var sentences = 0
+        var index = 0
+        var lastLetter = false
+        while index < chars.count {
+            let c = chars[index]
+            if c.isLetter {
+                lastLetter = true
+            } else if ".?!\u{2026}".contains(c), lastLetter {
+                var end = index + 1
+                while end < chars.count, ".?!\u{2026}\"'\u{BB}\u{201D})".contains(chars[end]) { end += 1 }
+                // Wait for whitespace or another character after `.` so decimals/ellipses do not trigger early,
+                // unless `?`, `!`, or `…` clearly ends the sentence once enough text has appeared.
+                let confirmed = end < chars.count
+                    ? chars[end].isWhitespace
+                    : (c != "." && end >= 12)
+                if confirmed {
+                    sentences += 1
+                    if sentences >= limit {
+                        return String(chars[..<end]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    }
+                    lastLetter = false
+                }
+                index = end
+                continue
+            }
+            index += 1
+        }
+        return nil
     }
 
     /// Forgets which conversation the memory holds, so that the next reply starts afresh.

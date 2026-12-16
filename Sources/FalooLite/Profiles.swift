@@ -7,6 +7,8 @@ struct Memory: Codable, Identifiable, Hashable {
     var date: Date
     /// The persona it was noted with ("none" without one): each partner remembers only its own conversations.
     var partner: String
+    /// 0 for a woman, 1 for a man; nil on older notes saved before gender was recorded.
+    var gender: Int? = nil
     var text: String
 }
 
@@ -48,6 +50,7 @@ struct Profile: Codable, Identifiable, Hashable {
 struct PendingConversation: Codable {
     var profile: UUID
     var partner: String
+    var gender: Int? = nil
     var system: String
     var turns: [ChatTurn]
 }
@@ -113,10 +116,10 @@ final class ProfileStore {
         profiles.first { $0.id == id }
     }
 
-    func remember(_ text: String, partner: String, for id: UUID) {
+    func remember(_ text: String, partner: String, gender: Int?, for id: UUID) {
         guard let index = profiles.firstIndex(where: { $0.id == id }) else { return }
         var profile = profiles[index]
-        profile.memories.append(Memory(date: .now, partner: partner, text: text))
+        profile.memories.append(Memory(date: .now, partner: partner, gender: gender, text: text))
         let own = profile.memories.filter { $0.partner == partner }
         if own.count > Self.kept {
             let dropped = Set(own.prefix(own.count - Self.kept).map(\.id))

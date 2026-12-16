@@ -9,6 +9,7 @@ struct ModelCheckView: View {
     @State private var importing = false
     @State private var copied = false
     @State private var editing: UUID?
+    @State private var importError: String?
 
     /// The person talking, chosen from the profiles on this phone.
     private var talkingAs: Binding<UUID?> {
@@ -43,6 +44,11 @@ struct ModelCheckView: View {
                     }
                     Button("Import a model file…") { importing = true }
                         .disabled(check.busy)
+                    if let importError {
+                        Text(importError)
+                            .font(.footnote)
+                            .foregroundStyle(.red)
+                    }
                 } header: {
                     Text("Models")
                 } footer: {
@@ -123,6 +129,12 @@ struct ModelCheckView: View {
                         }
                         Toggle("Listen again after each reply", isOn: $check.keepListening)
                         Toggle("Talk over the voice", isOn: $check.talkOverVoice)
+                    }
+                    Toggle("Short spoken replies", isOn: $check.conciseReplies)
+                    Picker("Talk direction", selection: $check.talkStyle) {
+                        ForEach(ModelCheck.TalkStyle.allCases) { style in
+                            Text(style.title).tag(style)
+                        }
                     }
                     Toggle("Check what was heard before sending", isOn: $check.reviewBeforeSending)
                     Toggle("Read replies aloud", isOn: $check.speakReplies)
@@ -207,8 +219,11 @@ struct ModelCheckView: View {
                 }
 
                 Section {
-                    NavigationLink("Talk with it") { ChatView(store: store, check: check) }
+                    NavigationLink("Debug chat log") { ChatView(store: store, check: check) }
                         .disabled(!check.isLoaded)
+                    NavigationLink("Audio record probe") { VoiceView() }
+                } header: {
+                    Text("Test tools")
                 }
 
                 Section {
@@ -221,17 +236,21 @@ struct ModelCheckView: View {
                         }
                     }
                 } footer: {
-                    Text("Paste them into the chat with Claude.")
+                    Text("Copies the measurement summary as JSON.")
                 }
             }
-            .navigationTitle("Model check")
+            .navigationTitle("Lab")
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
                 guard case .success(let url) = result else { return }
-                // One importer for both kinds of file, told apart by name.
-                if url.pathExtension.lowercased() == "json" {
+                importError = nil
+                let ext = url.pathExtension.lowercased()
+                // One importer for both kinds of file, told apart by extension.
+                if ext == "json" {
                     check.personas.importFile(from: url)
-                } else {
+                } else if ext == "gguf" {
                     Task { await store.importFile(from: url) }
+                } else {
+                    importError = "Choose a .gguf language model or a .json persona file."
                 }
             }
             .navigationDestination(item: $editing) { id in
@@ -247,6 +266,8 @@ struct ModelCheckView: View {
             .onChange(of: check.pauseSeconds) { check.saveSettings() }
             .onChange(of: check.keepListening) { check.saveSettings() }
             .onChange(of: check.reviewBeforeSending) { check.saveSettings() }
+            .onChange(of: check.conciseReplies) { check.saveSettings() }
+            .onChange(of: check.talkStyle) { check.saveSettings() }
             .task {
                 while !Task.isCancelled {
                     check.refreshMemory()

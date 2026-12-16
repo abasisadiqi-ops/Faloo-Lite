@@ -7,6 +7,31 @@ import UIKit
 @MainActor
 @Observable
 final class ModelCheck {
+    enum TalkStyle: String, CaseIterable, Identifiable {
+        /// Open space and one horizon line; a quiet living vessel responds to voice.
+        case horizon
+        /// Monochrome precision acoustic instrument with a radial iris meter.
+        case instrument
+        /// Three soft tonal strata with prominent synced spoken text at centre.
+        case strata
+
+        var id: String { rawValue }
+        var title: String {
+            switch self {
+            case .horizon: return "Horizon"
+            case .instrument: return "Instrument"
+            case .strata: return "Strata"
+            }
+        }
+        var summary: String {
+            switch self {
+            case .horizon: return "Open stillness, horizon line, breathing form"
+            case .instrument: return "Tactile acoustic instrument, radial iris"
+            case .strata: return "Three soft strata, prominent live text"
+            }
+        }
+    }
+
     enum TalkMode: String, CaseIterable, Identifiable {
         /// Hold the microphone while speaking.
         case hold
@@ -110,6 +135,12 @@ final class ModelCheck {
     /// In the pause mode: keep the microphone on beside the voice, with echo cancellation, so that the
     /// learner can talk over the partner.
     var talkOverVoice: Bool
+    /// Keep spoken replies to one or two short sentences (~96 tokens); memory notes stay uncapped.
+    var conciseReplies: Bool
+    /// Which of the three voice-first Talk directions is shown.
+    var talkStyle: TalkStyle
+    /// Set once the app has attempted its initial auto-load of already-downloaded models.
+    private var didAutoLoad = false
 
     // MARK: Speech state
 
@@ -163,12 +194,20 @@ final class ModelCheck {
         personaID = saved.string(forKey: "partner.persona")
         voiceIndex = min(max(saved.integer(forKey: "speech.voice"), 0), Voice.names.count - 1)
         speakReplies = saved.object(forKey: "speech.speakReplies") as? Bool ?? true
-        voiceSpeed = saved.object(forKey: "speech.speed") as? Double ?? 1.5
-        talkMode = TalkMode(rawValue: saved.string(forKey: "speech.mode") ?? "") ?? .hold
+        var speed = saved.object(forKey: "speech.speed") as? Double ?? 1.8
+        if !saved.bool(forKey: "speech.speedMigratedV5") {
+            if abs(speed - 1.5) < 0.01 { speed = 1.8 }
+            saved.set(speed, forKey: "speech.speed")
+            saved.set(true, forKey: "speech.speedMigratedV5")
+        }
+        voiceSpeed = speed
+        talkMode = TalkMode(rawValue: saved.string(forKey: "speech.mode") ?? "") ?? .pause
         pauseSeconds = saved.object(forKey: "speech.pause") as? Double ?? 1.2
         keepListening = saved.object(forKey: "speech.keepListening") as? Bool ?? true
         reviewBeforeSending = saved.object(forKey: "speech.review") as? Bool ?? false
         talkOverVoice = saved.object(forKey: "speech.talkOver") as? Bool ?? true
+        conciseReplies = saved.object(forKey: "chat.concise") as? Bool ?? true
+        talkStyle = TalkStyle(rawValue: saved.string(forKey: "ui.talkStyle") ?? "") ?? .horizon
         refreshMemory()
         audio.onInterruption = { [weak self] in self?.pauseTalk() }
     }
@@ -203,6 +242,8 @@ final class ModelCheck {
         defaults.set(keepListening, forKey: "speech.keepListening")
         defaults.set(reviewBeforeSending, forKey: "speech.review")
         defaults.set(talkOverVoice, forKey: "speech.talkOver")
+        defaults.set(conciseReplies, forKey: "chat.concise")
+        defaults.set(talkStyle.rawValue, forKey: "ui.talkStyle")
         if !usesDuplex && audio.isDuplex {
             cancelListening()
             audio.stopDuplex()
@@ -228,6 +269,20 @@ final class ModelCheck {
         } else {
             try? FileManager.default.removeItem(at: marker)
         }
+    }
+
+    /// Automatically loads already-downloaded language and speech models on first appearance,
+    /// unless the previous run was terminated unexpectedly by iOS (to prevent launch crash loops).
+    func autoLoadIfReady(store: ModelStore) async {
+        guard !didAutoLoad else { return }
+        didAutoLoad = true
+        guard interrupted == nil else { return }
+        if !isLoaded, !busy, let ready = store.languageItems.first(where: { $0.state == .ready }) {
+            await load(fileName: ready.fileName, url: store.url(for: ready.fileName), sha256: store.sha256(for: ready.fileName))
+        }
+        await loadSpeech(
+            recogniserFile: store.isReady(ModelCatalog.recogniser) ? store.url(for: ModelCatalog.recogniser.fileName) : nil,
+            voiceFile: store.isReady(ModelCatalog.voice) ? store.url(for: ModelCatalog.voice.fileName) : nil)
     }
 
     // MARK: The language model
@@ -315,7 +370,9 @@ final class ModelCheck {
         if usesDuplex && keepListening && talkVisible && audio.isDuplex {
             Task { await self.startListening(interrupt: false) }
         }
-        for await event in engine.reply(system: instructions, turns: turns) {
+        let tokenCap = conciseReplies ? 96 : 256
+        let sentenceCap: Int? = conciseReplies ? 2 : nil
+        for await event in engine.reply(system: instructions, turns: turns, maxTokens: tokenCap, maxSentences: sentenceCap) {
             switch event {
             case .text(let reply):
                 messages[index].text = reply
@@ -340,8 +397,8 @@ final class ModelCheck {
         replying = false
         refreshMemory()
         if let profile = profiles.currentID, !messages[index].failed {
-            profiles.pending = PendingConversation(profile: profile, partner: partnerKey, system: instructions,
-                                                   turns: conversationTurns)
+            profiles.pending = PendingConversation(profile: profile, partner: partnerKey, gender: voiceIndex,
+                                                   system: instructions, turns: conversationTurns)
         }
         if !messages[index].failed && !messages[index].cutOff { listenAgainWhenQuiet() }
     }
@@ -384,7 +441,8 @@ final class ModelCheck {
         let start = clock.now
         var note = ""
         var failed = false
-        for await event in engine.reply(system: conversation.system, turns: conversation.turns + [request]) {
+        for await event in engine.reply(system: conversation.system, turns: conversation.turns + [request],
+                                        maxTokens: 256, maxSentences: nil) {
             switch event {
             case .text(let text): note = text
             case .finished: break
@@ -394,7 +452,8 @@ final class ModelCheck {
         mark(nil)
         note = note.trimmingCharacters(in: .whitespacesAndNewlines)
         if !failed, !note.isEmpty {
-            profiles.remember(String(note.prefix(600)), partner: conversation.partner, for: profile.id)
+            profiles.remember(String(note.prefix(600)), partner: conversation.partner,
+                              gender: conversation.gender ?? voiceIndex, for: profile.id)
             lastNote = ((clock.now - start).milliseconds, note.count)
         }
         profiles.pending = nil
@@ -444,7 +503,7 @@ final class ModelCheck {
     }
 
     /// The learner may start speaking at any time, even while the partner is talking or writing.
-    var canListen: Bool { recogniserLoaded && isLoaded && activity == nil && !transcribing }
+    var canListen: Bool { recogniserLoaded && isLoaded && activity == nil && !transcribing && !remembering }
 
     /// The partner is writing or saying a reply.
     var partnerTalking: Bool { replying || audio.isSpeaking }
@@ -590,14 +649,18 @@ final class ModelCheck {
         // The wait for the reply counts from the end of the speech, not from the release or the pause.
         let speechEnded = stopped - .seconds(captured.trailingSilence)
         let seconds = Double(captured.samples.count) / Recogniser.sampleRate
-        guard seconds >= 0.3 else {
+        guard seconds >= 0.3, captured.hasSpeech || talkMode == .hold else {
             if cutIn {
                 emptyBargeIns += 1
                 listenAgainWhenQuiet()
             }
             speechError = talkMode == .hold
                 ? "That was too short to hear. Hold the microphone while you speak."
-                : "That was too short to hear. Tap the microphone and speak."
+                : "Nothing clear was heard. Tap the microphone and speak."
+            return
+        }
+        if !captured.hasSpeech {
+            speechError = "Nothing clear was heard. Hold the microphone closer while speaking."
             return
         }
         transcribing = true
@@ -819,6 +882,8 @@ final class ModelCheck {
         let replies = messages.filter { !$0.fromLearner }
         results["conversation"] = [
             "turns": messages.count,
+            "concise_replies": conciseReplies,
+            "talk_style": talkStyle.rawValue,
             "replies_cut_off": replies.filter(\.cutOff).count,
             "first_token_ms": replies.compactMap { $0.stats.map { rounded($0.firstTokenMilliseconds) } },
             "reused_tokens": replies.compactMap { $0.stats?.reusedTokens },
