@@ -45,8 +45,12 @@ jobs:
             CURRENT_PROJECT_VERSION=${{ github.run_number }} CODE_SIGNING_ALLOWED=NO build
       - name: Package the .ipa files
         run: |
+          app=build/Build/Products/Release-iphoneos/FalooLite.app
+          name=$(plutil -extract CFBundleDisplayName raw "$app/Info.plist")
+          if LC_ALL=C grep -q '[^ -~]' <<< "$name"; then echo "Info.plist name '$name' is not plain ASCII; SideStore cannot register it"; exit 1; fi
+          plutil -p "$app/en.lproj/InfoPlist.strings"
           mkdir -p ipa/Payload
-          cp -R build/Build/Products/Release-iphoneos/FalooLite.app ipa/Payload/
+          cp -R "$app" ipa/Payload/
           (cd ipa && zip -qry ../FalooLite.ipa Payload)
           # A second copy, signed ad hoc with the increased-memory entitlement, which SideStore keeps if the account allows it.
           codesign --force --sign - --timestamp=none ipa/Payload/FalooLite.app/Frameworks/llama.framework

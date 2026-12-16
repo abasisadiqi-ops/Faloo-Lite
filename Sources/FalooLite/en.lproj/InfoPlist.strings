@@ -1,0 +1,2 @@
+/* The Home Screen name. Info.plist keeps a plain ASCII name, because older SideStore releases send that name to Apple when they register the app, and Apple refuses letters such as the ʿ. */
+"CFBundleDisplayName" = "Faʿloo Lite";
