@@ -8,6 +8,12 @@ struct ModelCheckView: View {
     @State private var selected: String?
     @State private var importing = false
     @State private var copied = false
+    @State private var editing: UUID?
+
+    /// The person talking, chosen from the profiles on this phone.
+    private var talkingAs: Binding<UUID?> {
+        Binding(get: { check.profiles.currentID }, set: { check.profiles.currentID = $0 })
+    }
 
     var body: some View {
         NavigationStack {
@@ -41,6 +47,29 @@ struct ModelCheckView: View {
                     Text("Models")
                 } footer: {
                     Text("Each language model is about 3 GB. Use Wi-Fi and keep Lite open until a download finishes.")
+                }
+
+                Section {
+                    Picker("Talking as", selection: talkingAs) {
+                        Text("Nobody in particular").tag(UUID?.none)
+                        ForEach(check.profiles.profiles) { profile in
+                            Text(profile.displayName).tag(UUID?.some(profile.id))
+                        }
+                    }
+                    .disabled(check.busy)
+                    if let current = check.profiles.current {
+                        Button("Edit \(current.displayName)") { editing = current.id }
+                    }
+                    Button("Add a person") {
+                        let id = check.profiles.add()
+                        check.profiles.currentID = id
+                        editing = id
+                    }
+                    .disabled(check.busy)
+                } header: {
+                    Text("You")
+                } footer: {
+                    Text("Profiles stay on this phone. With one chosen, the partner knows who it is talking with, and when a conversation ends it notes what to remember for next time. Each partner remembers only its own conversations.")
                 }
 
                 Section {
@@ -93,6 +122,7 @@ struct ModelCheckView: View {
                             Slider(value: $check.pauseSeconds, in: 0.6...2.5, step: 0.1)
                         }
                         Toggle("Listen again after each reply", isOn: $check.keepListening)
+                        Toggle("Talk over the voice", isOn: $check.talkOverVoice)
                     }
                     Toggle("Check what was heard before sending", isOn: $check.reviewBeforeSending)
                     Toggle("Read replies aloud", isOn: $check.speakReplies)
@@ -124,7 +154,7 @@ struct ModelCheckView: View {
                 } header: {
                     Text("Speech")
                 } footer: {
-                    Text("A longer pause suits slower speech: Lite waits that long before sending. Speed 1.0 is the voice's own pace, slower than everyday speech. Speech recognition: malagasy-stt-300m (Apache-2.0), based on Omnilingual ASR by Meta. Malagasy voices trained on the Afrivoice Malagasy dataset by Digital Umuganda (CC BY 4.0), with modifications (resampling, filtering, alignment, machine-labelled transcripts). Text-to-speech based on tiny-voca (Apache-2.0).")
+                    Text("A longer pause suits slower speech: Lite waits that long before sending. Talking over the voice keeps the microphone on while the partner speaks, with the phone's echo cancellation; if you start speaking, the voice stops. Speed 1.0 is the voice's own pace, slower than everyday speech. Speech recognition: malagasy-stt-300m (Apache-2.0), based on Omnilingual ASR by Meta. Malagasy voices trained on the Afrivoice Malagasy dataset by Digital Umuganda (CC BY 4.0), with modifications (resampling, filtering, alignment, machine-labelled transcripts). Text-to-speech based on tiny-voca (Apache-2.0).")
                 }
 
                 Section("Run") {
@@ -204,8 +234,13 @@ struct ModelCheckView: View {
                     Task { await store.importFile(from: url) }
                 }
             }
+            .navigationDestination(item: $editing) { id in
+                ProfileView(check: check, id: id)
+            }
             .onChange(of: check.personaID) { check.partnerChanged() }
             .onChange(of: check.voiceIndex) { check.partnerChanged() }
+            .onChange(of: check.profiles.currentID) { check.partnerChanged() }
+            .onChange(of: check.talkOverVoice) { check.saveSettings() }
             .onChange(of: check.speakReplies) { check.saveSettings() }
             .onChange(of: check.voiceSpeed) { check.saveSettings() }
             .onChange(of: check.talkMode) { check.saveSettings() }

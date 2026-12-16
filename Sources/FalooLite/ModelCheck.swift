@@ -47,7 +47,16 @@ final class ModelCheck {
     }
 
     /// Who the partner is, when no persona is chosen.
-    static let anyone = "You are having a relaxed conversation with someone who is learning Malagasy."
+    static let anyone = "You are having a relaxed conversation in Malagasy."
+    /// Who they are talking with, when no profile is chosen.
+    static let someone = "The person you are talking with is learning Malagasy."
+
+    /// Asks the partner, at the end of a conversation, for a note to remember it by.
+    static func noteRequest(person: String) -> String {
+        "(This message is from the app, not from \(person). The conversation is over. In English and in at most "
+            + "three short sentences, note what you learned about \(person) and what you talked about, so that you "
+            + "remember it next time. Write only the note.)"
+    }
     /// How the partner talks, whoever they are: the conversation mode's manner.
     static let rules = """
         Speak natural, everyday Malagasy, as one person talking with another. \
@@ -58,6 +67,7 @@ final class ModelCheck {
 
     let engine = LlamaEngine()
     let personas = PersonaStore()
+    let profiles = ProfileStore()
     var useGPU = true
     private(set) var loadedFile: String?
     private(set) var loadedSHA256: String?
@@ -97,6 +107,9 @@ final class ModelCheck {
     var keepListening: Bool
     /// Put what was heard in the text field to correct, instead of sending it.
     var reviewBeforeSending: Bool
+    /// In the pause mode: keep the microphone on beside the voice, with echo cancellation, so that the
+    /// learner can talk over the partner.
+    var talkOverVoice: Bool
 
     // MARK: Speech state
 
@@ -126,6 +139,17 @@ final class ModelCheck {
     private var listenAgain: Task<Void, Never>?
     /// The instructions the current conversation was held with.
     private var promptInUse: String?
+    /// When the partner last fell quiet, for the pause mode's time limit.
+    private var quietSince = Date.now
+    /// Set when the learner spoke over the voice, while their turn goes on.
+    private var bargedIn = false
+    /// Times the learner spoke over the voice, and how many of those turns were empty when written down.
+    private(set) var bargeIns = 0
+    private(set) var emptyBargeIns = 0
+    /// Set while the model writes a note to remember the last conversation by.
+    private(set) var remembering = false
+    /// The last note: how long it took and how long it was.
+    private(set) var lastNote: (milliseconds: Double, characters: Int)?
 
     init() {
         limitAtLaunch = DeviceMemory.footprint() + DeviceMemory.available()
@@ -144,22 +168,29 @@ final class ModelCheck {
         pauseSeconds = saved.object(forKey: "speech.pause") as? Double ?? 1.2
         keepListening = saved.object(forKey: "speech.keepListening") as? Bool ?? true
         reviewBeforeSending = saved.object(forKey: "speech.review") as? Bool ?? false
+        talkOverVoice = saved.object(forKey: "speech.talkOver") as? Bool ?? true
         refreshMemory()
-        audio.onInterruption = { [weak self] in
-            self?.cancelListening()
-            self?.stopSpeaking()
-        }
+        audio.onInterruption = { [weak self] in self?.pauseTalk() }
     }
 
     var isLoaded: Bool { loadedFile != nil }
-    var busy: Bool { activity != nil || replying || transcribing }
+    var busy: Bool { activity != nil || replying || transcribing || remembering }
 
     var persona: Persona? { personas.persona(id: personaID) }
     var partnerName: String? { persona?.name(gender: voiceIndex) }
 
-    /// The instructions for the model: who the partner is, then how they talk.
+    /// The persona id that memories are kept under.
+    var partnerKey: String { persona?.id ?? "none" }
+
+    /// Echo cancellation is used in the pause mode, when the learner may talk over the partner.
+    var usesDuplex: Bool { talkMode == .pause && talkOverVoice }
+
+    /// The instructions for the model: who the partner is, who they are talking with and what they
+    /// remember of them, then how they talk.
     var systemPrompt: String {
-        (persona?.instructions(gender: voiceIndex) ?? Self.anyone) + "\n\n" + Self.rules
+        let partner = persona?.instructions(gender: voiceIndex) ?? Self.anyone
+        let person = profiles.current?.description(partner: partnerKey) ?? Self.someone
+        return partner + "\n\n" + person + "\n\n" + Self.rules
     }
 
     func saveSettings() {
@@ -171,6 +202,11 @@ final class ModelCheck {
         defaults.set(pauseSeconds, forKey: "speech.pause")
         defaults.set(keepListening, forKey: "speech.keepListening")
         defaults.set(reviewBeforeSending, forKey: "speech.review")
+        defaults.set(talkOverVoice, forKey: "speech.talkOver")
+        if !usesDuplex && audio.isDuplex {
+            cancelListening()
+            audio.stopDuplex()
+        }
     }
 
     /// A different partner means a new conversation.
@@ -216,12 +252,18 @@ final class ModelCheck {
         mark(nil)
         activity = nil
         refreshMemory()
+        // A conversation the app closed on is noted now, before the next one begins.
+        if isLoaded, let pending = profiles.pending {
+            remembering = true
+            Task { await self.remember(pending) }
+        }
     }
 
     func unload() async {
-        guard !busy else { return }
+        guard !busy, !remembering else { return }
         cancelListening()
         stopSpeaking()
+        audio.stopDuplex()
         await engine.unload()
         loadedFile = nil
         loadedSHA256 = nil
@@ -253,13 +295,15 @@ final class ModelCheck {
     /// first sound is measured from the end of their speech.
     func send(_ text: String, heard: Heard? = nil, since: ContinuousClock.Instant? = nil) async {
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        // The note on the last conversation is written first, so that this conversation remembers it.
+        while remembering { try? await Task.sleep(for: .milliseconds(50)) }
         guard !said.isEmpty, isLoaded, !busy else { return }
         let started = since ?? ContinuousClock.now
         replying = true
         speechError = nil
         stopSpeaking()
         messages.append(Message(fromLearner: true, text: said, heard: heard))
-        let turns = messages.map { ChatTurn(fromLearner: $0.fromLearner, text: $0.text) }
+        let turns = conversationTurns
         messages.append(Message(fromLearner: false, text: ""))
         let index = messages.count - 1
         let voiced = speakReplies && voiceLoaded
@@ -267,6 +311,10 @@ final class ModelCheck {
         mark("Conversation on \(loadedFile ?? "?")")
         let instructions = systemPrompt
         promptInUse = instructions
+        // With echo cancellation, listen for the next turn at once: the learner may talk over the reply.
+        if usesDuplex && keepListening && talkVisible && audio.isDuplex {
+            Task { await self.startListening(interrupt: false) }
+        }
         for await event in engine.reply(system: instructions, turns: turns) {
             switch event {
             case .text(let reply):
@@ -291,15 +339,65 @@ final class ModelCheck {
         mark(nil)
         replying = false
         refreshMemory()
+        if let profile = profiles.currentID, !messages[index].failed {
+            profiles.pending = PendingConversation(profile: profile, partner: partnerKey, system: instructions,
+                                                   turns: conversationTurns)
+        }
         if !messages[index].failed && !messages[index].cutOff { listenAgainWhenQuiet() }
     }
 
+    /// The conversation as the model holds it: failed replies are left out.
+    private var conversationTurns: [ChatTurn] {
+        messages.filter { !$0.failed }.map { ChatTurn(fromLearner: $0.fromLearner, text: $0.text) }
+    }
+
+    /// Ends the conversation. With a profile chosen, the partner first notes what to remember of it.
     func newConversation() {
-        guard !busy else { return }
+        guard !replying, !transcribing, activity == nil else { return }
         cancelListening()
         stopSpeaking()
         messages = []
         promptInUse = nil
+        if isLoaded, !remembering, let pending = profiles.pending {
+            remembering = true
+            Task { await self.remember(pending) }
+        }
+    }
+
+    /// Asks the partner for a note on a conversation and keeps it in the person's profile. The request
+    /// continues the conversation as the model holds it, so that only the request itself is read.
+    private func remember(_ conversation: PendingConversation) async {
+        remembering = true
+        defer {
+            remembering = false
+            refreshMemory()
+        }
+        guard isLoaded, let profile = profiles.profile(id: conversation.profile),
+              conversation.turns.filter(\.fromLearner).count >= 2 else {
+            profiles.pending = nil
+            return
+        }
+        let person = profile.trimmedName.isEmpty ? "the person you were talking with" : profile.trimmedName
+        let request = ChatTurn(fromLearner: true, text: Self.noteRequest(person: person))
+        mark("Noting the conversation on \(loadedFile ?? "?")")
+        let clock = ContinuousClock()
+        let start = clock.now
+        var note = ""
+        var failed = false
+        for await event in engine.reply(system: conversation.system, turns: conversation.turns + [request]) {
+            switch event {
+            case .text(let text): note = text
+            case .finished: break
+            case .failed: failed = true
+            }
+        }
+        mark(nil)
+        note = note.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !failed, !note.isEmpty {
+            profiles.remember(String(note.prefix(600)), partner: conversation.partner, for: profile.id)
+            lastNote = ((clock.now - start).milliseconds, note.count)
+        }
+        profiles.pending = nil
     }
 
     // MARK: Speech
@@ -336,6 +434,7 @@ final class ModelCheck {
     func unloadSpeech() async {
         cancelListening()
         stopSpeaking()
+        audio.stopDuplex()
         await voice.unload()
         await recogniser.unload()
         voiceLoaded = false
@@ -347,16 +446,29 @@ final class ModelCheck {
     /// The learner may start speaking at any time, even while the partner is talking or writing.
     var canListen: Bool { recogniserLoaded && isLoaded && activity == nil && !transcribing }
 
-    /// Starts the microphone. Stops the voice, and the reply if one is being written.
-    func startListening() async {
+    /// The partner is writing or saying a reply.
+    var partnerTalking: Bool { replying || audio.isSpeaking }
+
+    /// The learner may talk over the partner now: the microphone is on beside the voice.
+    var listeningOverPartner: Bool { listening && audio.isDuplex && partnerTalking && !bargedIn }
+
+    /// Starts the microphone. With `interrupt`, it stops the voice, and the reply if one is being written;
+    /// without, it listens beside them through echo cancellation.
+    func startListening(interrupt: Bool = true) async {
         guard canListen, !listening, !wantsToListen else { return }
         listenAgain?.cancel()
         listenAgain = nil
         wantsToListen = true
         speechError = nil
-        stopSpeaking()
-        if replying { engine.stopReply() }
+        bargedIn = false
+        quietSince = .now
+        if interrupt { interruptPartner() }
         do {
+            if usesDuplex && !audio.isDuplex {
+                try await audio.startDuplex()
+            } else if !usesDuplex && audio.isDuplex {
+                audio.stopDuplex()
+            }
             try await audio.startListening()
         } catch {
             wantsToListen = false
@@ -370,22 +482,77 @@ final class ModelCheck {
         }
         listening = true
         listeningStarted = .now
-        if talkMode == .pause { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+        if talkMode == .pause && interrupt { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
         watchListening()
     }
 
+    /// Stops the voice, and the reply if one is being written.
+    private func interruptPartner() {
+        if audio.isSpeaking, !replying, let last = messages.indices.last,
+           !messages[last].fromLearner, !messages[last].failed {
+            messages[last].cutOff = true
+        }
+        stopSpeaking()
+        if replying { engine.stopReply() }
+    }
+
+    /// The microphone button in the pause mode: starts listening; while the partner talks over an open
+    /// microphone, cuts in; otherwise sends what was said at once.
+    func microphoneTapped() async {
+        guard listening else {
+            await startListening()
+            return
+        }
+        if listeningOverPartner {
+            bargedIn = true
+            interruptPartner()
+            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+        } else {
+            await stopListening()
+        }
+    }
+
     /// Ends a turn at the 30-second limit, and in the pause mode when the learner pauses after speaking.
+    /// With echo cancellation, steady speech while the partner talks cuts in, and no turn ends until then.
     private func watchListening() {
         watcher?.cancel()
         watcher = Task { [weak self] in
+            var voiceWasPlaying = false
             while !Task.isCancelled {
                 try? await Task.sleep(for: .milliseconds(100))
                 guard let self, self.listening, !Task.isCancelled, let started = self.listeningStarted else { return }
-                let elapsed = Date.now.timeIntervalSince(started)
-                let heard = self.audio.capture.current
+                var heard = self.audio.capture.current
+                if self.audio.isDuplex {
+                    let voicePlaying = self.audio.isSpeaking
+                    // What is left of the voice after echo cancellation must not pass for the learner.
+                    self.audio.capture.strict = voicePlaying
+                    if self.partnerTalking { self.quietSince = .now }
+                    if self.partnerTalking && !self.bargedIn {
+                        voiceWasPlaying = voiceWasPlaying || voicePlaying
+                        if heard.recentSpeechSeconds >= 0.3 {
+                            self.bargedIn = true
+                            self.bargeIns += 1
+                            self.interruptPartner()
+                            UIImpactFeedbackGenerator(style: .light).impactOccurred()
+                        } else if heard.bufferedSeconds >= 10 {
+                            // Only stray moments of the voice were heard; start the recording afresh.
+                            self.audio.capture.restart()
+                        }
+                        continue
+                    }
+                    if voiceWasPlaying && !self.bargedIn {
+                        voiceWasPlaying = false
+                        // The voice ended on its own: forget what was heard under it, unless the learner
+                        // has just begun to speak.
+                        if heard.recentSpeechSeconds < 0.1 {
+                            self.audio.capture.restart()
+                            heard = self.audio.capture.current
+                        }
+                    }
+                }
                 // stopListening cancels this watcher, and a cancelled task would cut the reply short,
                 // so the turn ends in a task of its own.
-                if elapsed >= Recogniser.longest - 0.5 {
+                if heard.bufferedSeconds >= Recogniser.longest - 0.5 {
                     Task { await self.stopListening() }
                     return
                 }
@@ -394,8 +561,11 @@ final class ModelCheck {
                     Task { await self.stopListening() }
                     return
                 }
-                if heard.speechSeconds < 0.25 && elapsed >= 8 {
+                let waited = Date.now.timeIntervalSince(max(started, self.quietSince))
+                if heard.speechSeconds < 0.25 && waited >= 8 {
                     self.cancelListening()
+                    // The microphone goes off until the learner taps it again.
+                    self.audio.stopDuplex()
                     self.speechError = "Nothing was heard, so Lite stopped listening. Tap the microphone to talk."
                     return
                 }
@@ -414,10 +584,17 @@ final class ModelCheck {
         let stopped = ContinuousClock.now
         let speechSeconds = audio.capture.current.speechSeconds
         let captured = audio.stopListening()
+        audio.capture.strict = false
+        let cutIn = bargedIn
+        bargedIn = false
         // The wait for the reply counts from the end of the speech, not from the release or the pause.
         let speechEnded = stopped - .seconds(captured.trailingSilence)
         let seconds = Double(captured.samples.count) / Recogniser.sampleRate
         guard seconds >= 0.3 else {
+            if cutIn {
+                emptyBargeIns += 1
+                listenAgainWhenQuiet()
+            }
             speechError = talkMode == .hold
                 ? "That was too short to hear. Hold the microphone while you speak."
                 : "That was too short to hear. Tap the microphone and speak."
@@ -443,6 +620,11 @@ final class ModelCheck {
         refreshMemory()
         guard let heard else { return }
         guard !said.isEmpty else {
+            if cutIn {
+                // Probably the voice itself was taken for speech: listen on.
+                emptyBargeIns += 1
+                listenAgainWhenQuiet()
+            }
             speechError = "Nothing was heard. Try again, a little closer to the phone."
             return
         }
@@ -463,19 +645,27 @@ final class ModelCheck {
         wantsToListen = false
         watcher?.cancel()
         watcher = nil
+        bargedIn = false
+        audio.capture.strict = false
         guard listening else { return }
         listening = false
         listeningStarted = nil
         audio.cancelListening()
     }
 
-    /// Leaving the Talk screen stops the microphone and the voice.
+    /// Leaving the Talk screen, or the app, stops the microphone and the voice.
     func leaveTalk() {
         talkVisible = false
+        pauseTalk()
+    }
+
+    /// The app is no longer in front: the microphone goes off and the voice stops.
+    func pauseTalk() {
         listenAgain?.cancel()
         listenAgain = nil
         cancelListening()
         stopSpeaking()
+        audio.stopDuplex()
     }
 
     /// In the pause mode with "listen again" on: once the reply has been heard, listen for the next turn.
@@ -499,7 +689,7 @@ final class ModelCheck {
 
     /// Reads a reply aloud again.
     func say(_ text: String) {
-        guard voiceLoaded, !listening else { return }
+        guard voiceLoaded, !listening || audio.isDuplex else { return }
         stopSpeaking()
         beginSpeaking(replyID: nil, since: ContinuousClock.now, afterSpeech: false)
         queue(splitter.take(from: text, final: true))
@@ -561,7 +751,7 @@ final class ModelCheck {
     func resultsJSON() -> String {
         let bundle = Bundle.main.infoDictionary ?? [:]
         var results: [String: Any] = [
-            "schema": "faloo-lite-voice-v2",
+            "schema": "faloo-lite-voice-v3",
             "app": "\(bundle["CFBundleShortVersionString"] ?? "?") (\(bundle["CFBundleVersion"] ?? "?"))",
             "device": DeviceMemory.machine,
             "ios": UIDevice.current.systemVersion,
@@ -609,6 +799,23 @@ final class ModelCheck {
         ]
         if let partnerName { partner["name"] = partnerName }
         results["partner"] = partner
+        // Counts only: names, interests and memories stay on the phone.
+        var person: [String: Any] = [
+            "profiles": profiles.profiles.count,
+            "profile_chosen": profiles.current != nil,
+            "conversation_waiting_to_be_noted": profiles.pending != nil,
+        ]
+        if let current = profiles.current {
+            person["native_speaker"] = current.native
+            person["memories_with_this_partner"] = current.memories.filter { $0.partner == partnerKey }.count
+            person["memories_in_prompt"] = min(current.memories.filter { $0.partner == partnerKey }.count,
+                                               ProfileStore.recalled)
+        }
+        if let lastNote {
+            person["last_note_ms"] = rounded(lastNote.milliseconds)
+            person["last_note_characters"] = lastNote.characters
+        }
+        results["person"] = person
         let replies = messages.filter { !$0.fromLearner }
         results["conversation"] = [
             "turns": messages.count,
@@ -637,6 +844,10 @@ final class ModelCheck {
             "pause_s": rounded(pauseSeconds),
             "keep_listening": keepListening,
             "review_before_sending": reviewBeforeSending,
+            "talk_over_voice": talkOverVoice,
+            "echo_cancellation_used": usesDuplex,
+            "cut_ins_by_voice": bargeIns,
+            "cut_ins_with_nothing_heard": emptyBargeIns,
             "turns_spoken_by_learner": messages.filter { $0.heard != nil }.count,
         ]
         if let value = recogniserLoadMilliseconds { speech["recogniser_load_ms"] = rounded(value) }

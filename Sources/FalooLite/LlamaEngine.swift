@@ -57,7 +57,7 @@ final class StopSignal: @unchecked Sendable {
     }
 }
 
-struct ChatTurn: Sendable, Equatable {
+struct ChatTurn: Sendable, Equatable, Codable {
     var fromLearner: Bool
     var text: String
 }

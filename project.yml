@@ -4,7 +4,7 @@ options:
     iOS: "17.0"
 settings:
   base:
-    MARKETING_VERSION: "0.3"
+    MARKETING_VERSION: "0.4"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
@@ -30,7 +30,7 @@ targets:
         CFBundleDisplayName: Faloo Lite
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        NSMicrophoneUsageDescription: Faʿloo Lite listens while you hold the microphone, so that it can write down what you say in Malagasy.
+        NSMicrophoneUsageDescription: Faʿloo Lite listens when you talk to it, so that it can write down what you say in Malagasy. When you choose to talk over the voice, the microphone stays on while the partner speaks.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
     settings:

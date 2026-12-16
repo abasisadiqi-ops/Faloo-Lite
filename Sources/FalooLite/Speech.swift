@@ -154,6 +154,10 @@ struct Activity: Sendable {
     var silenceSeconds = 0.0
     /// The latest frame's level, from 0 to 1, for a meter.
     var level: Float = 0
+    /// Audio held now; silence before the speech is dropped, apart from a short lead-in.
+    var bufferedSeconds = 0.0
+    /// Speech within the last half second: steady speech, not a single loud moment.
+    var recentSpeechSeconds = 0.0
 }
 
 /// Collects microphone audio as 16 kHz mono floats, and tells speech from silence in 20 ms frames
@@ -167,9 +171,15 @@ final class CaptureBuffer: @unchecked Sendable {
     static let margin: Float = 12
     /// And above this level, in decibels below full scale.
     static let quietest: Float = -55
+    /// While the voice plays, what is left of it after echo cancellation must not count as speech.
+    static let strictMargin: Float = 18
+    /// Silence kept before the first speech, so that its start is not lost.
+    static let leadIn = 0.5
 
     private let lock = NSLock()
     private var converter: AVAudioConverter?
+    private var recording = true
+    private var strictness = false
     private var samples: [Float] = []
     private var analysed = 0
     private var floor: Float = 0
@@ -177,28 +187,77 @@ final class CaptureBuffer: @unchecked Sendable {
     private var activity = Activity()
     private var firstSpeech: Int?
     private var lastSpeech: Int?
+    /// Whether each of the last 25 frames (half a second) was speech.
+    private var recent = [Bool](repeating: false, count: 25)
+    private var recentIndex = 0
 
+    private static func converter(from format: AVAudioFormat) -> AVAudioConverter? {
+        let converter = AVAudioConverter(from: format, to: Self.format)
+        // Voice processing may give more than one channel.
+        converter?.downmix = true
+        return converter
+    }
+
+    /// Starts a recording from a new microphone.
     func begin(from format: AVAudioFormat) {
         lock.lock()
         defer { lock.unlock() }
-        converter = AVAudioConverter(from: format, to: Self.format)
+        converter = Self.converter(from: format)
         samples = []
-        samples.reserveCapacity(Int(Recogniser.sampleRate * Recogniser.longest))
-        resetAnalysis()
+        resetAnalysis(keepFloor: false)
+        recording = true
     }
 
-    private func resetAnalysis() {
+    /// Takes a microphone that stays on, without recording until `restart`.
+    func prepare(from format: AVAudioFormat) {
+        lock.lock()
+        defer { lock.unlock() }
+        converter = Self.converter(from: format)
+        samples = []
+        resetAnalysis(keepFloor: false)
+        recording = false
+    }
+
+    /// Starts a new recording from the same microphone, keeping what it has learned of the room.
+    func restart() {
+        lock.lock()
+        defer { lock.unlock() }
+        samples = []
+        resetAnalysis(keepFloor: true)
+        recording = true
+    }
+
+    /// Set while the voice plays: speech must then be louder to count.
+    var strict: Bool {
+        get {
+            lock.lock()
+            defer { lock.unlock() }
+            return strictness
+        }
+        set {
+            lock.lock()
+            strictness = newValue
+            lock.unlock()
+        }
+    }
+
+    private func resetAnalysis(keepFloor: Bool) {
         analysed = 0
-        floor = 0
-        hasFloor = false
+        if !keepFloor {
+            floor = 0
+            hasFloor = false
+        }
         activity = Activity()
         firstSpeech = nil
         lastSpeech = nil
+        recent = [Bool](repeating: false, count: recent.count)
+        recentIndex = 0
     }
 
     /// Judges each new 20 ms frame. Called with the lock held.
     private func analyse() {
         let frameSeconds = Double(Self.frame) / Recogniser.sampleRate
+        let margin = strictness ? Self.strictMargin : Self.margin
         while analysed + Self.frame <= samples.count {
             var sum: Float = 0
             for index in analysed..<(analysed + Self.frame) { sum += samples[index] * samples[index] }
@@ -208,7 +267,8 @@ final class CaptureBuffer: @unchecked Sendable {
                 hasFloor = true
             }
             activity.seconds += frameSeconds
-            if decibels > max(floor + Self.margin, Self.quietest) {
+            let speech = decibels > max(floor + margin, Self.quietest)
+            if speech {
                 activity.speechSeconds += frameSeconds
                 activity.silenceSeconds = 0
                 if firstSpeech == nil { firstSpeech = analysed }
@@ -218,9 +278,20 @@ final class CaptureBuffer: @unchecked Sendable {
                 // The floor drops at once to a quieter frame and rises slowly towards louder ones.
                 floor = decibels < floor ? decibels : floor + (decibels - floor) * 0.01
             }
+            recent[recentIndex] = speech
+            recentIndex = (recentIndex + 1) % recent.count
+            activity.recentSpeechSeconds = Double(recent.filter { $0 }.count) * frameSeconds
             activity.level = min(max((decibels + 60) / 60, 0), 1)
             analysed += Self.frame
         }
+        // Before any speech, keep only a short lead-in, so that a microphone left on does not fill up.
+        let leadIn = Int(Self.leadIn * Recogniser.sampleRate)
+        if firstSpeech == nil && samples.count > 4 * leadIn {
+            let drop = samples.count - leadIn
+            samples.removeFirst(drop)
+            analysed -= drop
+        }
+        activity.bufferedSeconds = Double(samples.count) / Recogniser.sampleRate
     }
 
     var current: Activity {
@@ -232,7 +303,7 @@ final class CaptureBuffer: @unchecked Sendable {
     func append(_ buffer: AVAudioPCMBuffer) {
         lock.lock()
         defer { lock.unlock() }
-        guard let converter, samples.count < Int(Recogniser.sampleRate * Recogniser.longest) else { return }
+        guard let converter, recording, samples.count < Int(Recogniser.sampleRate * Recogniser.longest) else { return }
         let ratio = Self.format.sampleRate / buffer.format.sampleRate
         let capacity = AVAudioFrameCount(Double(buffer.frameLength) * ratio) + 64
         guard let converted = AVAudioPCMBuffer(pcmFormat: Self.format, frameCapacity: capacity) else { return }
@@ -265,8 +336,8 @@ final class CaptureBuffer: @unchecked Sendable {
             trailing = Double(samples.count - last) / Recogniser.sampleRate
         }
         samples = []
-        converter = nil
-        resetAnalysis()
+        resetAnalysis(keepFloor: true)
+        recording = false
         return (result, trailing)
     }
 }
@@ -281,16 +352,23 @@ final class AudioIO {
                                             channels: 1, interleaved: false)!
     private var connected = false
     private var input: AVAudioEngine?
+    /// One engine for the microphone and the voice together, with the system's echo cancellation.
+    private var duplex: AVAudioEngine?
+    private let duplexPlayer = AVAudioPlayerNode()
+    private var duplexRecording = false
     private var generation = 0
     let capture = CaptureBuffer()
     @ObservationIgnored private var observers: [NSObjectProtocol] = []
-    /// Called when iOS takes the audio away, for a call or Siri.
+    @ObservationIgnored private var duplexObserver: NSObjectProtocol?
+    /// Called when iOS takes the audio away (a call, Siri) or the audio route changes under the duplex engine.
     @ObservationIgnored var onInterruption: (() -> Void)?
 
     /// Buffers scheduled and not yet heard.
     private(set) var queued = 0
     var isSpeaking: Bool { queued > 0 }
-    var isListening: Bool { input != nil }
+    var isListening: Bool { input != nil || duplexRecording }
+    /// The microphone stays on, with echo cancellation, so that the learner can talk over the voice.
+    var isDuplex: Bool { duplex != nil }
 
     init() {
         observers.append(NotificationCenter.default.addObserver(
@@ -308,7 +386,67 @@ final class AudioIO {
         try session.setActive(true)
     }
 
+    /// Starts the engine that keeps the microphone on beside the voice, with the system's voice processing
+    /// (echo cancellation). Nothing is recorded until `startListening`.
+    func startDuplex() async throws {
+        guard duplex == nil else { return }
+        guard await AVAudioApplication.requestRecordPermission() else { throw SpeechError.microphoneDenied }
+        stopSpeaking()
+        if input != nil { cancelListening() }
+        if output.isRunning { output.stop() }
+        try activateSession()
+        let engine = AVAudioEngine()
+        let node = engine.inputNode
+        try node.setVoiceProcessingEnabled(true)
+        engine.attach(duplexPlayer)
+        engine.connect(duplexPlayer, to: engine.mainMixerNode, format: voiceFormat)
+        let format = node.outputFormat(forBus: 0)
+        capture.prepare(from: format)
+        node.installTap(onBus: 0, bufferSize: 4096, format: format, block: Self.tap(into: capture))
+        engine.prepare()
+        do {
+            try engine.start()
+        } catch {
+            node.removeTap(onBus: 0)
+            engine.detach(duplexPlayer)
+            throw error
+        }
+        duplex = engine
+        duplexRecording = false
+        // A new audio route (headphones, Bluetooth) stops the engine, and the microphone's format may change
+        // under the tap; start again cleanly on the next turn. A notice while the engine runs is ignored.
+        duplexObserver = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange, object: engine, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self, let current = self.duplex, !current.isRunning else { return }
+                self.stopDuplex()
+                self.onInterruption?()
+            }
+        }
+    }
+
+    func stopDuplex() {
+        guard let engine = duplex else { return }
+        if let duplexObserver { NotificationCenter.default.removeObserver(duplexObserver) }
+        duplexObserver = nil
+        generation += 1
+        queued = 0
+        duplexPlayer.stop()
+        engine.inputNode.removeTap(onBus: 0)
+        engine.stop()
+        engine.detach(duplexPlayer)
+        duplex = nil
+        duplexRecording = false
+        _ = capture.finish()
+    }
+
     func startListening() async throws {
+        if duplex != nil {
+            capture.restart()
+            duplexRecording = true
+            return
+        }
         guard input == nil else { return }
         guard await AVAudioApplication.requestRecordPermission() else { throw SpeechError.microphoneDenied }
         stopSpeaking()
@@ -331,6 +469,11 @@ final class AudioIO {
     /// Stops the microphone and returns what it heard at 16 kHz, trimmed to the speech, and the silence
     /// since the speech ended.
     func stopListening() -> (samples: [Float], trailingSilence: Double) {
+        if duplex != nil {
+            guard duplexRecording else { return ([], 0) }
+            duplexRecording = false
+            return capture.finish()
+        }
         guard let engine = input else { return ([], 0) }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
@@ -352,15 +495,28 @@ final class AudioIO {
         samples.withUnsafeBufferPointer { source in
             channel.update(from: source.baseAddress!, count: samples.count)
         }
-        if !connected {
-            output.attach(player)
-            output.connect(player, to: output.mainMixerNode, format: voiceFormat)
-            connected = true
+        if let duplex, !duplex.isRunning {
+            // Stopped by a change of route: restarting it with the old tap could fail, so start over.
+            stopDuplex()
+            onInterruption?()
+            return
         }
-        if !output.isRunning {
-            try activateSession()
-            output.prepare()
-            try output.start()
+        let node: AVAudioPlayerNode
+        if duplex != nil {
+            // Through the duplex engine, so that echo cancellation knows what the voice is saying.
+            node = duplexPlayer
+        } else {
+            if !connected {
+                output.attach(player)
+                output.connect(player, to: output.mainMixerNode, format: voiceFormat)
+                connected = true
+            }
+            if !output.isRunning {
+                try activateSession()
+                output.prepare()
+                try output.start()
+            }
+            node = player
         }
         queued += 1
         let current = generation
@@ -370,8 +526,8 @@ final class AudioIO {
                 self.queued = max(self.queued - 1, 0)
             }
         }
-        player.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack, completionHandler: played)
-        if !player.isPlaying { player.play() }
+        node.scheduleBuffer(buffer, completionCallbackType: .dataPlayedBack, completionHandler: played)
+        if !node.isPlaying { node.play() }
     }
 
     // The audio engine calls these on its own threads, so they are made outside the main actor.
@@ -387,6 +543,7 @@ final class AudioIO {
         generation += 1
         queued = 0
         if connected { player.stop() }
+        if duplex != nil { duplexPlayer.stop() }
     }
 }
 

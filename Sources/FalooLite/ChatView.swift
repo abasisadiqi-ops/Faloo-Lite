@@ -85,10 +85,7 @@ struct ChatView: View {
         }
         .onDisappear { check.leaveTalk() }
         .onChange(of: scenePhase) {
-            if scenePhase != .active {
-                check.cancelListening()
-                check.stopSpeaking()
-            }
+            if scenePhase != .active { check.pauseTalk() }
         }
         .onChange(of: check.heardDraft) {
             guard let heard = check.heardDraft else { return }
@@ -113,7 +110,15 @@ struct ChatView: View {
                 text += " Tap the microphone and speak; Lite sends what you said when you pause."
                 if check.keepListening { text += " After each reply it listens again." }
             }
-            text += " You can speak at any time, even while the reply is being written or read."
+            if check.usesDuplex {
+                text += " You can talk over the reply: start speaking, and the voice stops."
+            } else {
+                text += " You can speak at any time, even while the reply is being written or read."
+            }
+        }
+        if let profile = check.profiles.current {
+            text += " You are talking as \(profile.displayName)."
+            text += " When you start a new conversation, what was said is noted so that the partner remembers it."
         }
         if !store.isReady(ModelCatalog.recogniser) || !store.isReady(ModelCatalog.voice) {
             text += " To speak and to hear the replies, get the speech recogniser and the voice on the Model check screen."
@@ -129,7 +134,8 @@ struct ChatView: View {
                     LevelMeter(level: check.audio.capture.current.level)
                     Text(String(format: "%.1f s", context.date.timeIntervalSince(since)))
                         .monospacedDigit()
-                    Text(check.talkMode == .hold ? "Let go to send" : "Pause to send")
+                    Text(check.talkMode == .hold ? "Let go to send"
+                         : (check.listeningOverPartner ? "Speak to cut in" : "Pause to send"))
                         .foregroundStyle(.secondary)
                     if check.talkMode == .pause {
                         Button("Cancel") { check.cancelListening() }
@@ -144,6 +150,13 @@ struct ChatView: View {
             HStack(spacing: 8) {
                 ProgressView()
                 Text(activity).foregroundStyle(.secondary)
+            }
+            .font(.callout)
+            .padding(.vertical, 6)
+        } else if check.remembering {
+            HStack(spacing: 8) {
+                ProgressView()
+                Text("Noting what to remember of the last conversation").foregroundStyle(.secondary)
             }
             .font(.callout)
             .padding(.vertical, 6)
@@ -199,16 +212,12 @@ struct ChatView: View {
             // Tap to talk; a tap while listening sends at once.
             Button {
                 writing = false
-                if check.listening {
-                    Task { await check.stopListening() }
-                } else {
-                    Task { await check.startListening() }
-                }
+                Task { await check.microphoneTapped() }
             } label: {
                 microphoneIcon
             }
             .disabled(!check.canListen && !check.listening)
-            .accessibilityLabel(check.listening ? "Send what you said" : "Speak")
+            .accessibilityLabel(check.listeningOverPartner ? "Cut in" : (check.listening ? "Send what you said" : "Speak"))
         }
     }
 }
