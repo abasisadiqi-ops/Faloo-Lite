@@ -4,7 +4,7 @@ options:
     iOS: "17.0"
 settings:
   base:
-    MARKETING_VERSION: "0.2"
+    MARKETING_VERSION: "0.3"
     CURRENT_PROJECT_VERSION: "1"
     SWIFT_VERSION: "5.0"
     TARGETED_DEVICE_FAMILY: "1"
@@ -16,16 +16,27 @@ targets:
     dependencies:
       - framework: Frameworks/llama.xcframework
         embed: true
+      # ONNX Runtime for the speech models: a static framework, linked into the app.
+      - framework: Frameworks/onnxruntime/onnxruntime.xcframework
+        embed: false
+      - sdk: Network.framework
+      - sdk: Security.framework
+      - sdk: SystemConfiguration.framework
+      - sdk: CoreML.framework
+        weak: true
     info:
       path: Info.plist
       properties:
         CFBundleDisplayName: Faloo Lite
         CFBundleShortVersionString: $(MARKETING_VERSION)
         CFBundleVersion: $(CURRENT_PROJECT_VERSION)
-        NSMicrophoneUsageDescription: Faʿloo Lite records your voice so that you can hear it back.
+        NSMicrophoneUsageDescription: Faʿloo Lite listens while you hold the microphone, so that it can write down what you say in Malagasy.
         UILaunchScreen: {}
         UISupportedInterfaceOrientations: [UIInterfaceOrientationPortrait]
     settings:
       base:
         PRODUCT_BUNDLE_IDENTIFIER: io.github.abasisadiqiops.falooLite
         CODE_SIGNING_ALLOWED: "NO"
+        SWIFT_OBJC_BRIDGING_HEADER: Sources/FalooLite/FalooLite-Bridging-Header.h
+        HEADER_SEARCH_PATHS: $(SRCROOT)/Frameworks/onnxruntime/Headers
+        OTHER_LDFLAGS: -lc++

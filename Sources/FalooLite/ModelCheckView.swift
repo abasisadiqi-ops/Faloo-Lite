@@ -20,7 +20,7 @@ struct ModelCheckView: View {
                 }
 
                 Section {
-                    ForEach(store.items) { item in
+                    ForEach(store.languageItems) { item in
                         ModelRow(item: item, store: store, check: check, selected: currentSelection == item.fileName)
                             .contentShape(Rectangle())
                             .onTapGesture {
@@ -40,7 +40,53 @@ struct ModelCheckView: View {
                 } header: {
                     Text("Models")
                 } footer: {
-                    Text("Each download is about 3 GB. Use Wi-Fi and keep Lite open until it finishes.")
+                    Text("Each language model is about 3 GB. Use Wi-Fi and keep Lite open until a download finishes.")
+                }
+
+                Section {
+                    ForEach(store.speechItems) { item in
+                        ModelRow(item: item, store: store, check: check, selected: false)
+                            .swipeActions {
+                                if item.state == .ready && !speechLoaded(item) {
+                                    Button("Delete", role: .destructive) { store.delete(item.fileName) }
+                                }
+                            }
+                    }
+                    Toggle("Read replies aloud", isOn: $check.speakReplies)
+                    Picker("Voice", selection: $check.voiceIndex) {
+                        ForEach(Voice.names.indices, id: \.self) { index in
+                            Text(Voice.names[index]).tag(index)
+                        }
+                    }
+                    VStack(alignment: .leading) {
+                        LabeledContent("Speaking speed", value: String(format: "%.1f", check.voiceSpeed))
+                        Slider(value: $check.voiceSpeed, in: 1.0...2.2, step: 0.1)
+                    }
+                    if check.voiceLoaded || check.recogniserLoaded {
+                        LabeledContent("Loaded", value: [check.recogniserLoaded ? "recogniser" : nil, check.voiceLoaded ? "voice" : nil]
+                            .compactMap { $0 }.joined(separator: " and "))
+                        Button("Unload speech") { Task { await check.unloadSpeech() } }
+                            .disabled(check.busy || check.listening)
+                    } else {
+                        Button("Load speech") {
+                            Task { await check.loadSpeech(recogniserFile: speechFile(ModelCatalog.recogniser), voiceFile: speechFile(ModelCatalog.voice)) }
+                        }
+                        .disabled(check.speechActivity != nil
+                                  || (speechFile(ModelCatalog.recogniser) == nil && speechFile(ModelCatalog.voice) == nil))
+                    }
+                    if let activity = check.speechActivity {
+                        HStack(spacing: 12) {
+                            ProgressView()
+                            Text(activity).foregroundStyle(.secondary)
+                        }
+                    }
+                    if let problem = check.speechError {
+                        Text(problem).foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Speech")
+                } footer: {
+                    Text("Speed 1.0 is the voice's own pace, slower than everyday speech. Speech recognition: malagasy-stt-300m (Apache-2.0), based on Omnilingual ASR by Meta. Malagasy voices trained on the Afrivoice Malagasy dataset by Digital Umuganda (CC BY 4.0), with modifications (resampling, filtering, alignment, machine-labelled transcripts). Text-to-speech based on tiny-voca (Apache-2.0).")
                 }
 
                 Section("Run") {
@@ -93,7 +139,7 @@ struct ModelCheckView: View {
                 }
 
                 Section {
-                    NavigationLink("Talk with it") { ChatView(check: check) }
+                    NavigationLink("Talk with it") { ChatView(store: store, check: check) }
                         .disabled(!check.isLoaded)
                 }
 
@@ -116,6 +162,9 @@ struct ModelCheckView: View {
                     Task { await store.importFile(from: url) }
                 }
             }
+            .onChange(of: check.speakReplies) { check.saveSpeechSettings() }
+            .onChange(of: check.voiceIndex) { check.saveSpeechSettings() }
+            .onChange(of: check.voiceSpeed) { check.saveSpeechSettings() }
             .task {
                 while !Task.isCancelled {
                     check.refreshMemory()
@@ -125,9 +174,17 @@ struct ModelCheckView: View {
         }
     }
 
+    private func speechFile(_ entry: CatalogEntry) -> URL? {
+        store.isReady(entry) ? store.url(for: entry.fileName) : nil
+    }
+
+    private func speechLoaded(_ item: ModelStore.Item) -> Bool {
+        item.entry?.kind == .voice ? check.voiceLoaded : check.recogniserLoaded
+    }
+
     /// The chosen model, or the first one that is ready.
     private var currentSelection: String? {
-        let ready = store.items.filter { $0.state == .ready }.map(\.fileName)
+        let ready = store.languageItems.filter { $0.state == .ready }.map(\.fileName)
         if let selected, ready.contains(selected) { return selected }
         return ready.first
     }

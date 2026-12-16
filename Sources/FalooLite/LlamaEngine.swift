@@ -28,13 +28,16 @@ struct BenchReport: Sendable {
 }
 
 struct ReplyStats: Sendable {
+    /// Tokens read for this reply: the new turn only, when the conversation so far was kept.
     var promptTokens: Int
+    /// Tokens of the conversation so far that were kept from the previous reply.
+    var reusedTokens: Int
     var firstTokenMilliseconds: Double
     var generatedTokens: Int
     var tokensPerSecond: Double
 }
 
-struct ChatTurn: Sendable {
+struct ChatTurn: Sendable, Equatable {
     var fromLearner: Bool
     var text: String
 }
@@ -74,6 +77,13 @@ actor LlamaEngine {
     private var batch: OpaquePointer?
     private var sampler: UnsafeMutablePointer<llama_sampler>?
     private var thinkingTemplate = false
+
+    // The conversation already in the model's memory, so that the next reply reads only the new turn.
+    private var cached: [llama_token] = []
+    private var cachedSystem: String?
+    private var cachedTurns: [ChatTurn] = []
+    /// Tokens that close the last reply; they are read at the start of the next turn.
+    private var pendingTail: [llama_token] = []
 
     private static let chunk = 512
     private static let contextLength: UInt32 = 4096
@@ -144,6 +154,7 @@ actor LlamaEngine {
     }
 
     func unload() {
+        forgetConversation()
         if let sampler { llama_sampler_free(sampler) }
         if let batch { llama_batch_ext_free(batch) }
         if let context { llama_free(context) }
@@ -162,6 +173,7 @@ actor LlamaEngine {
     func bench(promptTokens: Int = 1024, generate: Int = 64) throws -> BenchReport {
         guard let context, let sampler, let vocab else { throw EngineError.notLoaded }
         clearMemory()
+        forgetConversation()
         llama_sampler_reset(sampler)
         let span = max(Int(llama_vocab_n_tokens(vocab)) - 2000, 1)
         let prompt = (0..<promptTokens).map { llama_token(1000 + $0 % span) }
@@ -223,19 +235,36 @@ actor LlamaEngine {
             return
         }
         do {
+            guard let learner = turns.last, learner.fromLearner else { throw EngineError.tokenizeFailed }
+            let history = Array(turns.dropLast())
+            let limit = Int(Self.contextLength) - Self.maxReplyTokens - 64
+            var tokens: [llama_token] = []
             var kept = turns
-            var tokens = try tokenize(prompt(system: system, turns: kept))
-            while tokens.count > Int(Self.contextLength) - Self.maxReplyTokens - 64, kept.count > 1 {
-                kept.removeFirst()
-                tokens = try tokenize(prompt(system: system, turns: kept))
+            var reused = 0
+            if cachedSystem == system, cachedTurns == history, !cached.isEmpty {
+                let next = try tokenize(newTurn(learner.text), special: false)
+                if cached.count + pendingTail.count + next.count <= limit {
+                    tokens = pendingTail + next
+                    reused = cached.count
+                }
             }
-            clearMemory()
+            if reused == 0 {
+                tokens = try tokenize(prompt(system: system, turns: kept))
+                while tokens.count > limit, kept.count > 1 {
+                    kept.removeFirst()
+                    tokens = try tokenize(prompt(system: system, turns: kept))
+                }
+                clearMemory()
+                cached = []
+            }
+            // Until this reply ends cleanly, the memory does not match any conversation.
+            forgetConversation(keepTokens: true)
             llama_sampler_reset(sampler)
 
             let clock = ContinuousClock()
             let start = clock.now
-            try decode(tokens, from: 0)
-            var position = Int32(tokens.count)
+            try decode(tokens, from: Int32(cached.count))
+            cached += tokens
             var firstTokenAt: ContinuousClock.Instant?
             var generated = 0
             var pending: [UInt8] = []
@@ -259,22 +288,47 @@ actor LlamaEngine {
                     break
                 }
                 continuation.yield(.text(Self.visible(raw)))
-                try decode([token], from: position)
-                position += 1
+                try decode([token], from: Int32(cached.count))
+                cached.append(token)
             }
-            continuation.yield(.text(Self.visible(raw)))
+            let reply = Self.visible(raw)
+            continuation.yield(.text(reply))
+            if !Task.isCancelled {
+                cachedSystem = system
+                // The full history, as the caller sends it: when the oldest turns were trimmed, the memory
+                // holds the trimmed conversation, and the next turn continues from it.
+                cachedTurns = history + [learner, ChatTurn(fromLearner: false, text: reply)]
+                pendingTail = try tokenize("<|im_end|>\n", special: false)
+            }
 
             let end = clock.now
             let first = firstTokenAt ?? end
             let speaking = (end - first).milliseconds
             continuation.yield(.finished(ReplyStats(
                 promptTokens: tokens.count,
+                reusedTokens: reused,
                 firstTokenMilliseconds: (first - start).milliseconds,
                 generatedTokens: generated,
                 tokensPerSecond: speaking > 0 ? Double(max(generated - 1, 0)) / (speaking / 1000) : 0)))
         } catch {
+            forgetConversation()
             continuation.yield(.failed(error.localizedDescription))
         }
+    }
+
+    /// Forgets which conversation the memory holds, so that the next reply starts afresh.
+    private func forgetConversation(keepTokens: Bool = false) {
+        cachedSystem = nil
+        cachedTurns = []
+        pendingTail = []
+        if !keepTokens { cached = [] }
+    }
+
+    /// The learner's new turn and the opening of the reply, in the same format as `prompt`.
+    private func newTurn(_ text: String) -> String {
+        var turn = "<|im_start|>user\n\(text)<|im_end|>\n<|im_start|>assistant\n"
+        if thinkingTemplate { turn += "<think>\n\n</think>\n\n" }
+        return turn
     }
 
     /// Qwen-style chat format. When the model's template has a thinking block, an empty one
@@ -328,16 +382,17 @@ actor LlamaEngine {
         }
     }
 
-    private func tokenize(_ text: String) throws -> [llama_token] {
+    /// `special` adds the model's start-of-text token, if it has one; continuations leave it out.
+    private func tokenize(_ text: String, special: Bool = true) throws -> [llama_token] {
         guard let vocab else { throw EngineError.notLoaded }
         let length = Int32(text.utf8.count)
         var capacity = length + 8
         var tokens = [llama_token](repeating: 0, count: Int(capacity))
-        var count = llama_tokenize(vocab, text, length, &tokens, capacity, true, true)
+        var count = llama_tokenize(vocab, text, length, &tokens, capacity, special, true)
         if count < 0 {
             capacity = -count
             tokens = [llama_token](repeating: 0, count: Int(capacity))
-            count = llama_tokenize(vocab, text, length, &tokens, capacity, true, true)
+            count = llama_tokenize(vocab, text, length, &tokens, capacity, special, true)
         }
         guard count >= 0 else { throw EngineError.tokenizeFailed }
         return Array(tokens.prefix(Int(count)))

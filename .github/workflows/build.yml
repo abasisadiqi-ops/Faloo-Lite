@@ -15,6 +15,16 @@ env:
   XCODEGEN_SHA256: 85a9fc411a8d0c1679093b9cd56f6cc4d6b360758eb8a0819cc730e10730f63b
   LLAMA_BUILD: b13360
   LLAMA_XCFRAMEWORK_SHA256: de917afffbcc0d826ebd49b0dd98c46dd5395fbcfda13f0d1d3b42fd2c1e4980
+  # ONNX Runtime's CocoaPods archive (pod onnxruntime-c), for the speech models.
+  ORT_VERSION: 1.30.0
+  ORT_SHA256: ""
+  # The speech models, for the check below; the app downloads the same files.
+  VOICE_URL: https://huggingface.co/darioooooo0o/malagasy-tts-mgvoca/resolve/9474e447c0a9b63b44fea19e833f2999038738bf/onnx/mgvoca.onnx
+  VOICE_SHA256: 9afe452f6f558a6defd92f405054436f698d99ef7a759853f56e9985004a5af0
+  RECOGNISER_URL: https://huggingface.co/darioooooo0o/malagasy-stt-300m/resolve/1ee8fa40833cced437ec20250db879f0392e9910/onnx/model.int8.onnx
+  RECOGNISER_SHA256: 4a7c37d14eb04f51d8a4d55567388c294309334276d9dd5347fd9bed9cf36bd4
+  LABELS_URL: https://huggingface.co/darioooooo0o/malagasy-stt-300m/resolve/1ee8fa40833cced437ec20250db879f0392e9910/onnx/labels.txt
+  LABELS_SHA256: aad846c598ce9b5a3d4ccc8a70e7378b5b5360c28ee335230d191efcf72e3523
 jobs:
   build:
     runs-on: macos-15-intel
@@ -32,6 +42,46 @@ jobs:
           unzip -q "$RUNNER_TEMP/llama.zip" -d "$RUNNER_TEMP/llama"
           mkdir -p Frameworks
           mv "$RUNNER_TEMP/llama/build-apple/llama.xcframework" Frameworks/
+      - name: Fetch ONNX Runtime
+        run: |
+          curl -fsSL -o "$RUNNER_TEMP/ort.zip" "https://download.onnxruntime.ai/pod-archive-onnxruntime-c-$ORT_VERSION.zip"
+          echo "ONNX Runtime $ORT_VERSION archive: $(shasum -a 256 "$RUNNER_TEMP/ort.zip" | cut -d' ' -f1), $(stat -f%z "$RUNNER_TEMP/ort.zip") bytes"
+          if [ -n "$ORT_SHA256" ]; then
+            echo "$ORT_SHA256  $RUNNER_TEMP/ort.zip" | shasum -a 256 -c -
+          else
+            echo "::warning::ONNX Runtime is not pinned yet; pin the hash above before using this build"
+          fi
+          unzip -q "$RUNNER_TEMP/ort.zip" -d "$RUNNER_TEMP/ort"
+          find "$RUNNER_TEMP/ort" -maxdepth 3 | sed "s|$RUNNER_TEMP/ort/||" | head -40
+          mkdir -p Frameworks/onnxruntime/Headers
+          header=$(find "$RUNNER_TEMP/ort" -name onnxruntime_c_api.h | head -1)
+          cp "$(dirname "$header")"/*.h Frameworks/onnxruntime/Headers/
+          mv "$(find "$RUNNER_TEMP/ort" -maxdepth 3 -type d -name onnxruntime.xcframework | head -1)" Frameworks/onnxruntime/
+          ls Frameworks/onnxruntime/onnxruntime.xcframework Frameworks/onnxruntime/Headers
+      - name: Check the Malagasy text front end against the original
+        run: |
+          xcrun swiftc -O Sources/FalooLite/MalagasyText.swift Tests/MalagasyText/main.swift -o "$RUNNER_TEMP/mgcheck"
+          "$RUNNER_TEMP/mgcheck" Tests/MalagasyText/cases.json "$RUNNER_TEMP/speech-case.txt"
+      - name: Check the speech models through the C layer (macOS)
+        run: |
+          slice=$(find Frameworks/onnxruntime/onnxruntime.xcframework -maxdepth 1 -type d -name 'macos*' | head -1)
+          if [ -z "$slice" ]; then echo "::warning::No macOS slice in ONNX Runtime; speech check skipped"; exit 0; fi
+          mkdir -p "$RUNNER_TEMP/models"
+          curl -fsSL -o "$RUNNER_TEMP/models/voice.onnx" "$VOICE_URL"
+          curl -fsSL -o "$RUNNER_TEMP/models/recogniser.onnx" "$RECOGNISER_URL"
+          curl -fsSL -o "$RUNNER_TEMP/models/labels.txt" "$LABELS_URL"
+          cd "$RUNNER_TEMP/models"
+          echo "$VOICE_SHA256  voice.onnx" | shasum -a 256 -c -
+          echo "$RECOGNISER_SHA256  recogniser.onnx" | shasum -a 256 -c -
+          echo "$LABELS_SHA256  labels.txt" | shasum -a 256 -c -
+          cd "$GITHUB_WORKSPACE"
+          clang -O2 -I Frameworks/onnxruntime/Headers -I Sources/FalooLite \
+            Tests/Speech/speech_check.c Sources/FalooLite/OrtBridge.c -F "$slice" -framework onnxruntime -lc++ \
+            -framework Foundation -framework CoreFoundation -framework IOKit -framework Network -framework Security \
+            -framework SystemConfiguration -weak_framework CoreML -o "$RUNNER_TEMP/speech_check"
+          "$RUNNER_TEMP/speech_check" "$RUNNER_TEMP/models/voice.onnx" "$RUNNER_TEMP/models/recogniser.onnx" \
+            "$RUNNER_TEMP/models/labels.txt" "$RUNNER_TEMP/speech-case.txt"
+          rm -rf "$RUNNER_TEMP/models"
       - name: Generate the Xcode project
         run: |
           curl -fsSL -o "$RUNNER_TEMP/xcodegen.zip" "https://github.com/yonaskolb/XcodeGen/releases/download/$XCODEGEN_VERSION/xcodegen.zip"
@@ -53,6 +103,7 @@ jobs:
           cp -R "$app" ipa/Payload/
           (cd ipa && zip -qry ../FalooLite.ipa Payload)
           # A second copy, signed ad hoc with the increased-memory entitlement, which SideStore keeps if the account allows it.
+          ls -l ipa/Payload/FalooLite.app/FalooLite
           codesign --force --sign - --timestamp=none ipa/Payload/FalooLite.app/Frameworks/llama.framework
           codesign --force --sign - --timestamp=none --entitlements Config/memory.entitlements ipa/Payload/FalooLite.app
           codesign -d --entitlements - ipa/Payload/FalooLite.app

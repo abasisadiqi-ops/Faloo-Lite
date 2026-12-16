@@ -4,6 +4,9 @@ import UIKit
 
 /// A model file the app can download, pinned to one revision and checked by SHA-256.
 struct CatalogEntry: Hashable {
+    enum Kind: Hashable { case language, recogniser, voice }
+
+    let kind: Kind
     let fileName: String
     let title: String
     let detail: String
@@ -15,8 +18,30 @@ struct CatalogEntry: Hashable {
 enum ModelCatalog {
     private static let base = "https://huggingface.co/mradermacher/AfriqueQwen3.5-4B-Instruct-v1-GGUF/resolve/816992689df26003073b4353eb6370cd95ebb27f/"
 
+    private static let recogniserBase = "https://huggingface.co/darioooooo0o/malagasy-stt-300m/resolve/1ee8fa40833cced437ec20250db879f0392e9910/"
+    private static let voiceBase = "https://huggingface.co/darioooooo0o/malagasy-tts-mgvoca/resolve/9474e447c0a9b63b44fea19e833f2999038738bf/"
+
+    static let recogniser = CatalogEntry(
+        kind: .recogniser,
+        fileName: "malagasy-stt-300m.int8.onnx",
+        title: "Speech recogniser",
+        detail: "Writes down what you say in Malagasy (malagasy-stt-300m).",
+        url: URL(string: recogniserBase + "onnx/model.int8.onnx")!,
+        bytes: 370_379_730,
+        sha256: "4a7c37d14eb04f51d8a4d55567388c294309334276d9dd5347fd9bed9cf36bd4")
+
+    static let voice = CatalogEntry(
+        kind: .voice,
+        fileName: "mgvoca.onnx",
+        title: "Voice",
+        detail: "Speaks the replies, as a woman or a man (MGVoca).",
+        url: URL(string: voiceBase + "onnx/mgvoca.onnx")!,
+        bytes: 21_356_577,
+        sha256: "9afe452f6f558a6defd92f405054436f698d99ef7a759853f56e9985004a5af0")
+
     static let entries: [CatalogEntry] = [
         CatalogEntry(
+            kind: .language,
             fileName: "AfriqueQwen3.5-4B-Instruct-v1.Q4_K_M.gguf",
             title: "AfriqueQwen3.5 4B, 4-bit",
             detail: "McGill's instruction model, which speaks Malagasy. Same base and size as the model Lite will use.",
@@ -24,12 +49,15 @@ enum ModelCatalog {
             bytes: 3_066_385_696,
             sha256: "951914fb9e2924867bc64ab4675cbd3891a674876fffff8a220ebbf06657c8fe"),
         CatalogEntry(
+            kind: .language,
             fileName: "AfriqueQwen3.5-4B-Instruct-v1.Q3_K_M.gguf",
             title: "AfriqueQwen3.5 4B, 3-bit",
             detail: "The same model, smaller, in case the 4-bit copy needs too much memory.",
             url: URL(string: base + "AfriqueQwen3.5-4B-Instruct-v1.Q3_K_M.gguf")!,
             bytes: 2_535_216_416,
             sha256: "688e5bf58e8a99625f6180dd1817d670b0a66b31d2314098fd42e75602693f5b"),
+        recogniser,
+        voice,
     ]
 }
 
@@ -83,6 +111,19 @@ final class ModelStore {
             imported.append(file)
             states[file] = .ready
         }
+    }
+
+    /// Language models: the catalogue's and the learner's own.
+    var languageItems: [Item] {
+        items.filter { $0.entry == nil || $0.entry?.kind == .language }
+    }
+
+    var speechItems: [Item] {
+        items.filter { $0.entry != nil && $0.entry?.kind != .language }
+    }
+
+    func isReady(_ entry: CatalogEntry) -> Bool {
+        states[entry.fileName] == .ready
     }
 
     var items: [Item] {
