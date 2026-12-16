@@ -44,6 +44,36 @@ struct ModelCheckView: View {
                 }
 
                 Section {
+                    Picker("Partner", selection: $check.personaID) {
+                        Text("No persona").tag(String?.none)
+                        ForEach(check.personas.personas) { persona in
+                            Text(persona.name(gender: check.voiceIndex)).tag(String?.some(persona.id))
+                        }
+                    }
+                    Picker("Woman or man", selection: $check.voiceIndex) {
+                        ForEach(Voice.names.indices, id: \.self) { index in
+                            Text(Voice.names[index]).tag(index)
+                        }
+                    }
+                    .pickerStyle(.segmented)
+                    if let persona = check.persona {
+                        Text(persona.summary)
+                            .font(.footnote)
+                            .foregroundStyle(.secondary)
+                    }
+                    Button("Import persona sheets…") { importing = true }
+                    if let problem = check.personas.error {
+                        Text(problem).foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Partner")
+                } footer: {
+                    Text(check.personas.personas.isEmpty
+                         ? "Persona sheets are a private file (faloo-lite-personas-v1). Import it to talk with a particular person. The voice follows woman or man."
+                         : "Changing the partner starts a new conversation. The voice follows woman or man.")
+                }
+
+                Section {
                     ForEach(store.speechItems) { item in
                         ModelRow(item: item, store: store, check: check, selected: false)
                             .swipeActions {
@@ -52,12 +82,20 @@ struct ModelCheckView: View {
                                 }
                             }
                     }
-                    Toggle("Read replies aloud", isOn: $check.speakReplies)
-                    Picker("Voice", selection: $check.voiceIndex) {
-                        ForEach(Voice.names.indices, id: \.self) { index in
-                            Text(Voice.names[index]).tag(index)
+                    Picker("Talking", selection: $check.talkMode) {
+                        ForEach(ModelCheck.TalkMode.allCases) { mode in
+                            Text(mode.title).tag(mode)
                         }
                     }
+                    if check.talkMode == .pause {
+                        VStack(alignment: .leading) {
+                            LabeledContent("Pause that sends", value: String(format: "%.1f s", check.pauseSeconds))
+                            Slider(value: $check.pauseSeconds, in: 0.6...2.5, step: 0.1)
+                        }
+                        Toggle("Listen again after each reply", isOn: $check.keepListening)
+                    }
+                    Toggle("Check what was heard before sending", isOn: $check.reviewBeforeSending)
+                    Toggle("Read replies aloud", isOn: $check.speakReplies)
                     VStack(alignment: .leading) {
                         LabeledContent("Speaking speed", value: String(format: "%.1f", check.voiceSpeed))
                         Slider(value: $check.voiceSpeed, in: 1.0...2.2, step: 0.1)
@@ -86,7 +124,7 @@ struct ModelCheckView: View {
                 } header: {
                     Text("Speech")
                 } footer: {
-                    Text("Speed 1.0 is the voice's own pace, slower than everyday speech. Speech recognition: malagasy-stt-300m (Apache-2.0), based on Omnilingual ASR by Meta. Malagasy voices trained on the Afrivoice Malagasy dataset by Digital Umuganda (CC BY 4.0), with modifications (resampling, filtering, alignment, machine-labelled transcripts). Text-to-speech based on tiny-voca (Apache-2.0).")
+                    Text("A longer pause suits slower speech: Lite waits that long before sending. Speed 1.0 is the voice's own pace, slower than everyday speech. Speech recognition: malagasy-stt-300m (Apache-2.0), based on Omnilingual ASR by Meta. Malagasy voices trained on the Afrivoice Malagasy dataset by Digital Umuganda (CC BY 4.0), with modifications (resampling, filtering, alignment, machine-labelled transcripts). Text-to-speech based on tiny-voca (Apache-2.0).")
                 }
 
                 Section("Run") {
@@ -158,13 +196,22 @@ struct ModelCheckView: View {
             }
             .navigationTitle("Model check")
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
-                if case .success(let url) = result {
+                guard case .success(let url) = result else { return }
+                // One importer for both kinds of file, told apart by name.
+                if url.pathExtension.lowercased() == "json" {
+                    check.personas.importFile(from: url)
+                } else {
                     Task { await store.importFile(from: url) }
                 }
             }
-            .onChange(of: check.speakReplies) { check.saveSpeechSettings() }
-            .onChange(of: check.voiceIndex) { check.saveSpeechSettings() }
-            .onChange(of: check.voiceSpeed) { check.saveSpeechSettings() }
+            .onChange(of: check.personaID) { check.partnerChanged() }
+            .onChange(of: check.voiceIndex) { check.partnerChanged() }
+            .onChange(of: check.speakReplies) { check.saveSettings() }
+            .onChange(of: check.voiceSpeed) { check.saveSettings() }
+            .onChange(of: check.talkMode) { check.saveSettings() }
+            .onChange(of: check.pauseSeconds) { check.saveSettings() }
+            .onChange(of: check.keepListening) { check.saveSettings() }
+            .onChange(of: check.reviewBeforeSending) { check.saveSettings() }
             .task {
                 while !Task.isCancelled {
                     check.refreshMemory()

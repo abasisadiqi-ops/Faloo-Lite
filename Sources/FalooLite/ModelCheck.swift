@@ -2,14 +2,25 @@ import Foundation
 import Observation
 import UIKit
 
-/// The phone check: loads a model, measures memory and speed, and holds a short conversation,
+/// The phone check: loads a model, measures memory and speed, and holds a conversation,
 /// typed or spoken, with replies read aloud.
 @MainActor
 @Observable
 final class ModelCheck {
+    enum TalkMode: String, CaseIterable, Identifiable {
+        /// Hold the microphone while speaking.
+        case hold
+        /// Tap once; Lite sends when the learner pauses.
+        case pause
+
+        var id: String { rawValue }
+        var title: String { self == .hold ? "Hold to talk" : "Tap, then pause to send" }
+    }
+
     struct Heard {
         var audioSeconds: Double
         var milliseconds: Double
+        var speechSeconds: Double
     }
 
     struct Message: Identifiable {
@@ -23,6 +34,8 @@ final class ModelCheck {
         /// For a reply: from the end of the learner's speech (or from sending) to the first sound.
         var firstSoundMilliseconds: Double?
         var firstSoundAfterSpeech = false
+        /// The learner spoke before the reply was finished.
+        var cutOff = false
     }
 
     struct Spoken {
@@ -33,22 +46,27 @@ final class ModelCheck {
         var afterSpeech = false
     }
 
-    /// A short instruction in the manner of the conversation mode. Personas come later, from a separate file.
-    static let system = """
-        You are having a relaxed conversation with someone who is learning Malagasy. \
-        Speak natural, everyday Malagasy. Reply in one or two short sentences, as a friendly person would. \
-        If you are not sure what they mean, ask. Do not correct their mistakes unless they ask you to.
+    /// Who the partner is, when no persona is chosen.
+    static let anyone = "You are having a relaxed conversation with someone who is learning Malagasy."
+    /// How the partner talks, whoever they are: the conversation mode's manner.
+    static let rules = """
+        Speak natural, everyday Malagasy, as one person talking with another. \
+        Reply in one or two short sentences. If you are not sure what they mean, ask. \
+        Do not correct their mistakes unless they ask you to. \
+        You are not an assistant: do not offer help or services, and never ask how you can help.
         """
 
     let engine = LlamaEngine()
+    let personas = PersonaStore()
     var useGPU = true
     private(set) var loadedFile: String?
     private(set) var loadedSHA256: String?
     private(set) var loadReport: LoadReport?
     private(set) var bench: BenchReport?
     private(set) var lastReply: ReplyStats?
-    private(set) var busy = false
     private(set) var activity: String?
+    private(set) var replying = false
+    private(set) var transcribing = false
     private(set) var error: String?
     private(set) var footprint: UInt64 = 0
     private(set) var available: UInt64 = 0
@@ -63,16 +81,28 @@ final class ModelCheck {
     private let marker: URL
     private let defaults = UserDefaults.standard
 
-    // MARK: Speech
+    // MARK: Settings
+
+    /// The chosen persona's id; nil for no persona.
+    var personaID: String?
+    /// 0 for a woman, 1 for a man: the partner's name and voice.
+    var voiceIndex: Int
+    var speakReplies: Bool
+    /// The voice's speed input; 1.0 is slower than everyday speech.
+    var voiceSpeed: Double
+    var talkMode: TalkMode
+    /// In the pause mode: how long a pause ends the learner's turn.
+    var pauseSeconds: Double
+    /// In the pause mode: listen again when the reply has been spoken.
+    var keepListening: Bool
+    /// Put what was heard in the text field to correct, instead of sending it.
+    var reviewBeforeSending: Bool
+
+    // MARK: Speech state
 
     let recogniser = Recogniser()
     let voice = Voice()
     let audio = AudioIO()
-    var speakReplies: Bool
-    /// 0 for the woman's voice, 1 for the man's.
-    var voiceIndex: Int
-    /// The voice's speed input; 1.0 is slower than everyday speech.
-    var voiceSpeed: Double
     private(set) var recogniserLoaded = false
     private(set) var voiceLoaded = false
     private(set) var recogniserLoadMilliseconds: Double?
@@ -84,10 +114,18 @@ final class ModelCheck {
     private(set) var listeningStarted: Date?
     private(set) var lastHeard: Heard?
     private(set) var lastSpoken: Spoken?
+    /// What was heard, waiting in the text field for the learner to check.
+    var heardDraft: String?
+    /// Set while the Talk screen is open, so that Lite only listens again there.
+    var talkVisible = false
     private var wantsToListen = false
     private var splitter = SentenceSplitter()
     private var sentences: AsyncStream<String>.Continuation?
     private var speaking: Task<Void, Never>?
+    private var watcher: Task<Void, Never>?
+    private var listenAgain: Task<Void, Never>?
+    /// The instructions the current conversation was held with.
+    private var promptInUse: String?
 
     init() {
         limitAtLaunch = DeviceMemory.footprint() + DeviceMemory.available()
@@ -98,18 +136,47 @@ final class ModelCheck {
         interrupted = try? String(contentsOf: marker, encoding: .utf8)
         try? FileManager.default.removeItem(at: marker)
         let saved = UserDefaults.standard
-        speakReplies = saved.object(forKey: "speech.speakReplies") as? Bool ?? true
+        personaID = saved.string(forKey: "partner.persona")
         voiceIndex = min(max(saved.integer(forKey: "speech.voice"), 0), Voice.names.count - 1)
+        speakReplies = saved.object(forKey: "speech.speakReplies") as? Bool ?? true
         voiceSpeed = saved.object(forKey: "speech.speed") as? Double ?? 1.5
+        talkMode = TalkMode(rawValue: saved.string(forKey: "speech.mode") ?? "") ?? .hold
+        pauseSeconds = saved.object(forKey: "speech.pause") as? Double ?? 1.2
+        keepListening = saved.object(forKey: "speech.keepListening") as? Bool ?? true
+        reviewBeforeSending = saved.object(forKey: "speech.review") as? Bool ?? false
         refreshMemory()
+        audio.onInterruption = { [weak self] in
+            self?.cancelListening()
+            self?.stopSpeaking()
+        }
     }
 
     var isLoaded: Bool { loadedFile != nil }
+    var busy: Bool { activity != nil || replying || transcribing }
 
-    func saveSpeechSettings() {
-        defaults.set(speakReplies, forKey: "speech.speakReplies")
+    var persona: Persona? { personas.persona(id: personaID) }
+    var partnerName: String? { persona?.name(gender: voiceIndex) }
+
+    /// The instructions for the model: who the partner is, then how they talk.
+    var systemPrompt: String {
+        (persona?.instructions(gender: voiceIndex) ?? Self.anyone) + "\n\n" + Self.rules
+    }
+
+    func saveSettings() {
+        defaults.set(personaID, forKey: "partner.persona")
         defaults.set(voiceIndex, forKey: "speech.voice")
+        defaults.set(speakReplies, forKey: "speech.speakReplies")
         defaults.set(voiceSpeed, forKey: "speech.speed")
+        defaults.set(talkMode.rawValue, forKey: "speech.mode")
+        defaults.set(pauseSeconds, forKey: "speech.pause")
+        defaults.set(keepListening, forKey: "speech.keepListening")
+        defaults.set(reviewBeforeSending, forKey: "speech.review")
+    }
+
+    /// A different partner means a new conversation.
+    func partnerChanged() {
+        saveSettings()
+        if let promptInUse, promptInUse != systemPrompt { newConversation() }
     }
 
     func refreshMemory() {
@@ -131,7 +198,6 @@ final class ModelCheck {
 
     func load(fileName: String, url: URL, sha256: String?) async {
         guard !busy else { return }
-        busy = true
         activity = "Loading"
         error = nil
         bench = nil
@@ -149,12 +215,12 @@ final class ModelCheck {
         }
         mark(nil)
         activity = nil
-        busy = false
         refreshMemory()
     }
 
     func unload() async {
         guard !busy else { return }
+        cancelListening()
         stopSpeaking()
         await engine.unload()
         loadedFile = nil
@@ -168,7 +234,6 @@ final class ModelCheck {
 
     func runBench() async {
         guard isLoaded, !busy else { return }
-        busy = true
         activity = "Running the speed test"
         error = nil
         mark("Speed test on \(loadedFile ?? "?")")
@@ -179,7 +244,6 @@ final class ModelCheck {
         }
         mark(nil)
         activity = nil
-        busy = false
         refreshMemory()
     }
 
@@ -191,7 +255,7 @@ final class ModelCheck {
         let said = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !said.isEmpty, isLoaded, !busy else { return }
         let started = since ?? ContinuousClock.now
-        busy = true
+        replying = true
         speechError = nil
         stopSpeaking()
         messages.append(Message(fromLearner: true, text: said, heard: heard))
@@ -201,13 +265,16 @@ final class ModelCheck {
         let voiced = speakReplies && voiceLoaded
         if voiced { beginSpeaking(replyID: messages[index].id, since: started, afterSpeech: heard != nil) }
         mark("Conversation on \(loadedFile ?? "?")")
-        for await event in engine.reply(system: Self.system, turns: turns) {
+        let instructions = systemPrompt
+        promptInUse = instructions
+        for await event in engine.reply(system: instructions, turns: turns) {
             switch event {
             case .text(let reply):
                 messages[index].text = reply
                 if voiced { queue(splitter.take(from: reply, final: false)) }
             case .finished(let stats):
                 messages[index].stats = stats
+                messages[index].cutOff = stats.stopped
                 lastReply = stats
             case .failed(let reason):
                 messages[index].text = reason
@@ -215,19 +282,24 @@ final class ModelCheck {
             }
         }
         if voiced {
-            if !messages[index].failed { queue(splitter.take(from: messages[index].text, final: true)) }
+            if !messages[index].failed && !messages[index].cutOff {
+                queue(splitter.take(from: messages[index].text, final: true))
+            }
             sentences?.finish()
             sentences = nil
         }
         mark(nil)
-        busy = false
+        replying = false
         refreshMemory()
+        if !messages[index].failed && !messages[index].cutOff { listenAgainWhenQuiet() }
     }
 
     func newConversation() {
         guard !busy else { return }
+        cancelListening()
         stopSpeaking()
         messages = []
+        promptInUse = nil
     }
 
     // MARK: Speech
@@ -262,6 +334,7 @@ final class ModelCheck {
     }
 
     func unloadSpeech() async {
+        cancelListening()
         stopSpeaking()
         await voice.unload()
         await recogniser.unload()
@@ -271,13 +344,18 @@ final class ModelCheck {
         refreshMemory()
     }
 
-    var canListen: Bool { recogniserLoaded && isLoaded && !busy }
+    /// The learner may start speaking at any time, even while the partner is talking or writing.
+    var canListen: Bool { recogniserLoaded && isLoaded && activity == nil && !transcribing }
 
+    /// Starts the microphone. Stops the voice, and the reply if one is being written.
     func startListening() async {
         guard canListen, !listening, !wantsToListen else { return }
+        listenAgain?.cancel()
+        listenAgain = nil
         wantsToListen = true
         speechError = nil
         stopSpeaking()
+        if replying { engine.stopReply() }
         do {
             try await audio.startListening()
         } catch {
@@ -286,27 +364,66 @@ final class ModelCheck {
             return
         }
         guard wantsToListen else {
-            // Released while the microphone was starting.
-            _ = audio.stopListening()
+            // Released or cancelled while the microphone was starting.
+            audio.cancelListening()
             return
         }
         listening = true
         listeningStarted = .now
+        if talkMode == .pause { UIImpactFeedbackGenerator(style: .light).impactOccurred() }
+        watchListening()
     }
 
+    /// Ends a turn at the 30-second limit, and in the pause mode when the learner pauses after speaking.
+    private func watchListening() {
+        watcher?.cancel()
+        watcher = Task { [weak self] in
+            while !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+                guard let self, self.listening, !Task.isCancelled, let started = self.listeningStarted else { return }
+                let elapsed = Date.now.timeIntervalSince(started)
+                let heard = self.audio.capture.current
+                // stopListening cancels this watcher, and a cancelled task would cut the reply short,
+                // so the turn ends in a task of its own.
+                if elapsed >= Recogniser.longest - 0.5 {
+                    Task { await self.stopListening() }
+                    return
+                }
+                guard self.talkMode == .pause else { continue }
+                if heard.speechSeconds >= 0.25 && heard.silenceSeconds >= self.pauseSeconds {
+                    Task { await self.stopListening() }
+                    return
+                }
+                if heard.speechSeconds < 0.25 && elapsed >= 8 {
+                    self.cancelListening()
+                    self.speechError = "Nothing was heard, so Lite stopped listening. Tap the microphone to talk."
+                    return
+                }
+            }
+        }
+    }
+
+    /// Stops the microphone, writes down what was heard and sends it (or leaves it to be checked).
     func stopListening() async {
         wantsToListen = false
         guard listening else { return }
+        watcher?.cancel()
+        watcher = nil
         listening = false
         listeningStarted = nil
-        let samples = audio.stopListening()
-        let released = ContinuousClock.now
-        let seconds = Double(samples.count) / Recogniser.sampleRate
+        let stopped = ContinuousClock.now
+        let speechSeconds = audio.capture.current.speechSeconds
+        let captured = audio.stopListening()
+        // The wait for the reply counts from the end of the speech, not from the release or the pause.
+        let speechEnded = stopped - .seconds(captured.trailingSilence)
+        let seconds = Double(captured.samples.count) / Recogniser.sampleRate
         guard seconds >= 0.3 else {
-            speechError = "That was too short to hear. Hold the button while you speak."
+            speechError = talkMode == .hold
+                ? "That was too short to hear. Hold the microphone while you speak."
+                : "That was too short to hear. Tap the microphone and speak."
             return
         }
-        busy = true
+        transcribing = true
         speechActivity = "Writing down what you said"
         mark("Recognising speech")
         let clock = ContinuousClock()
@@ -314,22 +431,70 @@ final class ModelCheck {
         var said = ""
         var heard: Heard?
         do {
-            said = try await recogniser.transcribe(samples)
-            heard = Heard(audioSeconds: seconds, milliseconds: (clock.now - start).milliseconds)
+            said = try await recogniser.transcribe(captured.samples)
+            heard = Heard(audioSeconds: seconds, milliseconds: (clock.now - start).milliseconds, speechSeconds: speechSeconds)
             lastHeard = heard
         } catch {
             speechError = error.localizedDescription
         }
         mark(nil)
         speechActivity = nil
-        busy = false
+        transcribing = false
         refreshMemory()
         guard let heard else { return }
         guard !said.isEmpty else {
             speechError = "Nothing was heard. Try again, a little closer to the phone."
             return
         }
-        await send(said, heard: heard, since: released)
+        // A reply that the learner interrupted finishes its last token first.
+        while replying {
+            await Task.yield()
+            try? await Task.sleep(for: .milliseconds(20))
+        }
+        if reviewBeforeSending {
+            heardDraft = said
+            return
+        }
+        await send(said, heard: heard, since: speechEnded)
+    }
+
+    /// Stops the microphone and forgets what it heard.
+    func cancelListening() {
+        wantsToListen = false
+        watcher?.cancel()
+        watcher = nil
+        guard listening else { return }
+        listening = false
+        listeningStarted = nil
+        audio.cancelListening()
+    }
+
+    /// Leaving the Talk screen stops the microphone and the voice.
+    func leaveTalk() {
+        talkVisible = false
+        listenAgain?.cancel()
+        listenAgain = nil
+        cancelListening()
+        stopSpeaking()
+    }
+
+    /// In the pause mode with "listen again" on: once the reply has been heard, listen for the next turn.
+    private func listenAgainWhenQuiet() {
+        guard talkMode == .pause, keepListening, talkVisible, recogniserLoaded else { return }
+        listenAgain?.cancel()
+        listenAgain = Task { [weak self] in
+            if let speaking = self?.speaking { await speaking.value }
+            while self?.audio.isSpeaking == true {
+                if Task.isCancelled { return }
+                try? await Task.sleep(for: .milliseconds(50))
+            }
+            // A moment's gap, so that the microphone does not catch the end of the voice.
+            try? await Task.sleep(for: .milliseconds(300))
+            guard let self, !Task.isCancelled, self.talkMode == .pause, self.keepListening, self.talkVisible,
+                  !self.listening, !self.busy, self.heardDraft == nil else { return }
+            self.listenAgain = nil
+            await self.startListening()
+        }
     }
 
     /// Reads a reply aloud again.
@@ -396,7 +561,7 @@ final class ModelCheck {
     func resultsJSON() -> String {
         let bundle = Bundle.main.infoDictionary ?? [:]
         var results: [String: Any] = [
-            "schema": "faloo-lite-voice-v1",
+            "schema": "faloo-lite-voice-v2",
             "app": "\(bundle["CFBundleShortVersionString"] ?? "?") (\(bundle["CFBundleVersion"] ?? "?"))",
             "device": DeviceMemory.machine,
             "ios": UIDevice.current.systemVersion,
@@ -437,6 +602,21 @@ final class ModelCheck {
                 "lowest_available": bench.minimumAvailable,
             ] as [String: Any]
         }
+        var partner: [String: Any] = [
+            "persona": persona?.id ?? "none",
+            "gender": voiceIndex == 1 ? "man" : "woman",
+            "personas_imported": personas.personas.count,
+        ]
+        if let partnerName { partner["name"] = partnerName }
+        results["partner"] = partner
+        let replies = messages.filter { !$0.fromLearner }
+        results["conversation"] = [
+            "turns": messages.count,
+            "replies_cut_off": replies.filter(\.cutOff).count,
+            "first_token_ms": replies.compactMap { $0.stats.map { rounded($0.firstTokenMilliseconds) } },
+            "reused_tokens": replies.compactMap { $0.stats?.reusedTokens },
+            "first_sound_ms": replies.compactMap { $0.firstSoundMilliseconds.map { rounded($0) } },
+        ] as [String: Any]
         if let lastReply {
             results["last_reply"] = [
                 "prompt_tokens": lastReply.promptTokens,
@@ -444,6 +624,7 @@ final class ModelCheck {
                 "first_token_ms": rounded(lastReply.firstTokenMilliseconds),
                 "generated_tokens": lastReply.generatedTokens,
                 "tokens_per_s": rounded(lastReply.tokensPerSecond),
+                "stopped": lastReply.stopped,
             ] as [String: Any]
         }
         var speech: [String: Any] = [
@@ -452,6 +633,10 @@ final class ModelCheck {
             "voice": Voice.names[voiceIndex],
             "speed": rounded(voiceSpeed),
             "speak_replies": speakReplies,
+            "talk_mode": talkMode.rawValue,
+            "pause_s": rounded(pauseSeconds),
+            "keep_listening": keepListening,
+            "review_before_sending": reviewBeforeSending,
             "turns_spoken_by_learner": messages.filter { $0.heard != nil }.count,
         ]
         if let value = recogniserLoadMilliseconds { speech["recogniser_load_ms"] = rounded(value) }
@@ -461,6 +646,7 @@ final class ModelCheck {
         if let heard = lastHeard {
             speech["last_heard"] = [
                 "audio_s": rounded(heard.audioSeconds),
+                "speech_s": rounded(heard.speechSeconds),
                 "recognise_ms": rounded(heard.milliseconds),
                 "real_time_factor": rounded(heard.milliseconds / 1000 / max(heard.audioSeconds, 0.001), places: 3),
             ] as [String: Any]

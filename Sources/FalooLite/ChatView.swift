@@ -8,6 +8,7 @@ struct ChatView: View {
     @State private var draft = ""
     @State private var holding = false
     @FocusState private var writing: Bool
+    @Environment(\.scenePhase) private var scenePhase
 
     var body: some View {
         VStack(spacing: 0) {
@@ -58,7 +59,7 @@ struct ChatView: View {
             .padding(.horizontal)
             .padding(.vertical, 8)
         }
-        .navigationTitle("Talk")
+        .navigationTitle(check.partnerName.map { "Talk with \($0)" } ?? "Talk")
         .navigationBarTitleDisplayMode(.inline)
         .toolbar {
             ToolbarItemGroup(placement: .topBarTrailing) {
@@ -66,7 +67,7 @@ struct ChatView: View {
                     Button {
                         if check.audio.isSpeaking { check.stopSpeaking() }
                         check.speakReplies.toggle()
-                        check.saveSpeechSettings()
+                        check.saveSettings()
                     } label: {
                         Image(systemName: check.speakReplies ? "speaker.wave.2.fill" : "speaker.slash")
                     }
@@ -77,18 +78,43 @@ struct ChatView: View {
             }
         }
         .task {
+            check.talkVisible = true
             await check.loadSpeech(
                 recogniserFile: store.isReady(ModelCatalog.recogniser) ? store.url(for: ModelCatalog.recogniser.fileName) : nil,
                 voiceFile: store.isReady(ModelCatalog.voice) ? store.url(for: ModelCatalog.voice.fileName) : nil)
         }
-        .onDisappear {
-            if check.listening { Task { await check.stopListening() } }
+        .onDisappear { check.leaveTalk() }
+        .onChange(of: scenePhase) {
+            if scenePhase != .active {
+                check.cancelListening()
+                check.stopSpeaking()
+            }
+        }
+        .onChange(of: check.heardDraft) {
+            guard let heard = check.heardDraft else { return }
+            draft = heard
+            check.heardDraft = nil
+            writing = true
         }
     }
 
     private var introduction: String {
-        var text = "Say something in Malagasy. The model answers in a sentence or two and does not correct you unless you ask."
-        if check.recogniserLoaded { text += " Hold the microphone while you speak, and let go when you have finished." }
+        var text = "Say something in Malagasy. "
+        if let name = check.partnerName {
+            text += "\(name) answers in a sentence or two and does not correct you unless you ask."
+        } else {
+            text += "The model answers in a sentence or two and does not correct you unless you ask."
+        }
+        if check.recogniserLoaded {
+            switch check.talkMode {
+            case .hold:
+                text += " Hold the microphone while you speak, and let go when you have finished."
+            case .pause:
+                text += " Tap the microphone and speak; Lite sends what you said when you pause."
+                if check.keepListening { text += " After each reply it listens again." }
+            }
+            text += " You can speak at any time, even while the reply is being written or read."
+        }
         if !store.isReady(ModelCatalog.recogniser) || !store.isReady(ModelCatalog.voice) {
             text += " To speak and to hear the replies, get the speech recogniser and the voice on the Model check screen."
         }
@@ -98,12 +124,21 @@ struct ChatView: View {
     @ViewBuilder private var status: some View {
         if check.listening, let since = check.listeningStarted {
             TimelineView(.periodic(from: since, by: 0.1)) { context in
-                Label(String(format: "Listening… %.1f s. Let go to send.", context.date.timeIntervalSince(since)),
-                      systemImage: "waveform")
-                    .font(.callout)
-                    .foregroundStyle(.red)
-                    .frame(maxWidth: .infinity)
-                    .padding(.vertical, 6)
+                HStack(spacing: 10) {
+                    Image(systemName: "waveform")
+                    LevelMeter(level: check.audio.capture.current.level)
+                    Text(String(format: "%.1f s", context.date.timeIntervalSince(since)))
+                        .monospacedDigit()
+                    Text(check.talkMode == .hold ? "Let go to send" : "Pause to send")
+                        .foregroundStyle(.secondary)
+                    if check.talkMode == .pause {
+                        Button("Cancel") { check.cancelListening() }
+                    }
+                }
+                .font(.callout)
+                .foregroundStyle(.red)
+                .padding(.horizontal)
+                .padding(.vertical, 6)
             }
         } else if let activity = check.speechActivity {
             HStack(spacing: 8) {
@@ -130,30 +165,67 @@ struct ChatView: View {
         }
     }
 
-    /// Hold to talk: the microphone listens while the finger is down.
-    private var microphone: some View {
+    private var microphoneIcon: some View {
         Image(systemName: check.listening ? "mic.circle.fill" : "mic.circle")
             .font(.system(size: 30))
             .foregroundStyle(check.listening ? Color.red : (check.canListen ? Color.accentColor : Color.secondary))
             .scaleEffect(check.listening ? 1.25 : 1)
             .animation(.easeOut(duration: 0.15), value: check.listening)
             .contentShape(Rectangle())
-            .gesture(
-                DragGesture(minimumDistance: 0)
-                    .onChanged { _ in
-                        guard !holding, check.canListen else { return }
-                        holding = true
-                        writing = false
-                        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
-                        Task { await check.startListening() }
-                    }
-                    .onEnded { _ in
-                        guard holding else { return }
-                        holding = false
-                        Task { await check.stopListening() }
-                    })
-            .accessibilityLabel("Hold to speak")
-            .accessibilityAddTraits(.isButton)
+    }
+
+    @ViewBuilder private var microphone: some View {
+        switch check.talkMode {
+        case .hold:
+            // Hold to talk: the microphone listens while the finger is down.
+            microphoneIcon
+                .gesture(
+                    DragGesture(minimumDistance: 0)
+                        .onChanged { _ in
+                            guard !holding, check.canListen else { return }
+                            holding = true
+                            writing = false
+                            UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+                            Task { await check.startListening() }
+                        }
+                        .onEnded { _ in
+                            guard holding else { return }
+                            holding = false
+                            Task { await check.stopListening() }
+                        })
+                .accessibilityLabel("Hold to speak")
+                .accessibilityAddTraits(.isButton)
+        case .pause:
+            // Tap to talk; a tap while listening sends at once.
+            Button {
+                writing = false
+                if check.listening {
+                    Task { await check.stopListening() }
+                } else {
+                    Task { await check.startListening() }
+                }
+            } label: {
+                microphoneIcon
+            }
+            .disabled(!check.canListen && !check.listening)
+            .accessibilityLabel(check.listening ? "Send what you said" : "Speak")
+        }
+    }
+}
+
+/// A small bar showing how loud the microphone hears the learner.
+private struct LevelMeter: View {
+    let level: Float
+
+    var body: some View {
+        GeometryReader { proxy in
+            ZStack(alignment: .leading) {
+                Capsule().fill(Color.red.opacity(0.15))
+                Capsule().fill(Color.red).frame(width: proxy.size.width * CGFloat(level))
+            }
+        }
+        .frame(width: 60, height: 6)
+        .accessibilityHidden(true)
     }
 }
 
@@ -163,7 +235,7 @@ private struct MessageRow: View {
 
     var body: some View {
         VStack(alignment: message.fromLearner ? .trailing : .leading, spacing: 4) {
-            Text(message.text.isEmpty ? "…" : message.text)
+            Text(message.text.isEmpty ? "…" : message.text + (message.cutOff ? " —" : ""))
                 .textSelection(.enabled)
                 .padding(.horizontal, 14)
                 .padding(.vertical, 9)
@@ -187,13 +259,15 @@ private struct MessageRow: View {
 
     private var caption: String? {
         if let heard = message.heard {
-            return String(format: "Heard %.1f s of speech · written down in %.1f s", heard.audioSeconds, heard.milliseconds / 1000)
+            let seconds = heard.speechSeconds > 0 ? heard.speechSeconds : heard.audioSeconds
+            return String(format: "Heard %.1f s of speech · written down in %.1f s", seconds, heard.milliseconds / 1000)
         }
         guard let stats = message.stats else { return nil }
         var parts = [String(format: "First word %.1f s · %.0f tokens/s", stats.firstTokenMilliseconds / 1000, stats.tokensPerSecond)]
         if let sound = message.firstSoundMilliseconds {
             parts.append(String(format: "voice %.1f s after you %@", sound / 1000, message.firstSoundAfterSpeech ? "stopped" : "sent"))
         }
+        if message.cutOff { parts.append("cut off when you spoke") }
         return parts.joined(separator: " · ")
     }
 }

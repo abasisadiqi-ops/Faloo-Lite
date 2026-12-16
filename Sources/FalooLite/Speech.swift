@@ -145,15 +145,38 @@ actor Voice {
     }
 }
 
-/// Collects microphone audio as 16 kHz mono floats. The tap calls `append` on an audio thread.
+/// What the speech detector has heard since listening began.
+struct Activity: Sendable {
+    var seconds = 0.0
+    /// Time judged to be speech.
+    var speechSeconds = 0.0
+    /// Silence since the last speech, or since the start if there was none.
+    var silenceSeconds = 0.0
+    /// The latest frame's level, from 0 to 1, for a meter.
+    var level: Float = 0
+}
+
+/// Collects microphone audio as 16 kHz mono floats, and tells speech from silence in 20 ms frames
+/// against a noise floor that follows the room. The tap calls `append` on an audio thread.
 final class CaptureBuffer: @unchecked Sendable {
     static let format = AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: Recogniser.sampleRate,
                                       channels: 1, interleaved: false)!
+    /// 20 ms at 16 kHz.
+    static let frame = 320
+    /// Speech must be this far above the noise floor, in decibels.
+    static let margin: Float = 12
+    /// And above this level, in decibels below full scale.
+    static let quietest: Float = -55
 
     private let lock = NSLock()
     private var converter: AVAudioConverter?
     private var samples: [Float] = []
-    private var lastLevel: Float = 0
+    private var analysed = 0
+    private var floor: Float = 0
+    private var hasFloor = false
+    private var activity = Activity()
+    private var firstSpeech: Int?
+    private var lastSpeech: Int?
 
     func begin(from format: AVAudioFormat) {
         lock.lock()
@@ -161,7 +184,49 @@ final class CaptureBuffer: @unchecked Sendable {
         converter = AVAudioConverter(from: format, to: Self.format)
         samples = []
         samples.reserveCapacity(Int(Recogniser.sampleRate * Recogniser.longest))
-        lastLevel = 0
+        resetAnalysis()
+    }
+
+    private func resetAnalysis() {
+        analysed = 0
+        floor = 0
+        hasFloor = false
+        activity = Activity()
+        firstSpeech = nil
+        lastSpeech = nil
+    }
+
+    /// Judges each new 20 ms frame. Called with the lock held.
+    private func analyse() {
+        let frameSeconds = Double(Self.frame) / Recogniser.sampleRate
+        while analysed + Self.frame <= samples.count {
+            var sum: Float = 0
+            for index in analysed..<(analysed + Self.frame) { sum += samples[index] * samples[index] }
+            let decibels = 20 * log10(max((sum / Float(Self.frame)).squareRoot(), 0.000_001))
+            if !hasFloor {
+                floor = decibels
+                hasFloor = true
+            }
+            activity.seconds += frameSeconds
+            if decibels > max(floor + Self.margin, Self.quietest) {
+                activity.speechSeconds += frameSeconds
+                activity.silenceSeconds = 0
+                if firstSpeech == nil { firstSpeech = analysed }
+                lastSpeech = analysed + Self.frame
+            } else {
+                activity.silenceSeconds += frameSeconds
+                // The floor drops at once to a quieter frame and rises slowly towards louder ones.
+                floor = decibels < floor ? decibels : floor + (decibels - floor) * 0.01
+            }
+            activity.level = min(max((decibels + 60) / 60, 0), 1)
+            analysed += Self.frame
+        }
+    }
+
+    var current: Activity {
+        lock.lock()
+        defer { lock.unlock() }
+        return activity
     }
 
     func append(_ buffer: AVAudioPCMBuffer) {
@@ -183,33 +248,26 @@ final class CaptureBuffer: @unchecked Sendable {
             return buffer
         }
         guard error == nil, let data = converted.floatChannelData?[0] else { return }
-        let count = Int(converted.frameLength)
-        let chunk = UnsafeBufferPointer(start: data, count: count)
-        samples.append(contentsOf: chunk)
-        var sum: Float = 0
-        for value in chunk { sum += value * value }
-        lastLevel = count > 0 ? (sum / Float(count)).squareRoot() : 0
+        samples.append(contentsOf: UnsafeBufferPointer(start: data, count: Int(converted.frameLength)))
+        analyse()
     }
 
-    var level: Float {
+    /// Everything heard, trimmed to the speech with 0.4 s either side if any speech was found, and the
+    /// silence between the end of the speech and now.
+    func finish() -> (samples: [Float], trailingSilence: Double) {
         lock.lock()
         defer { lock.unlock() }
-        return lastLevel
-    }
-
-    var seconds: Double {
-        lock.lock()
-        defer { lock.unlock() }
-        return Double(samples.count) / Recogniser.sampleRate
-    }
-
-    func finish() -> [Float] {
-        lock.lock()
-        defer { lock.unlock() }
-        let result = samples
+        var result = samples
+        var trailing = 0.0
+        if let first = firstSpeech, let last = lastSpeech {
+            let keep = Int(0.4 * Recogniser.sampleRate)
+            result = Array(samples[max(first - keep, 0)..<min(last + keep, samples.count)])
+            trailing = Double(samples.count - last) / Recogniser.sampleRate
+        }
         samples = []
         converter = nil
-        return result
+        resetAnalysis()
+        return (result, trailing)
     }
 }
 
@@ -225,11 +283,24 @@ final class AudioIO {
     private var input: AVAudioEngine?
     private var generation = 0
     let capture = CaptureBuffer()
+    @ObservationIgnored private var observers: [NSObjectProtocol] = []
+    /// Called when iOS takes the audio away, for a call or Siri.
+    @ObservationIgnored var onInterruption: (() -> Void)?
 
     /// Buffers scheduled and not yet heard.
     private(set) var queued = 0
     var isSpeaking: Bool { queued > 0 }
     var isListening: Bool { input != nil }
+
+    init() {
+        observers.append(NotificationCenter.default.addObserver(
+            forName: AVAudioSession.interruptionNotification, object: nil, queue: .main
+        ) { [weak self] note in
+            let raw = note.userInfo?[AVAudioSessionInterruptionTypeKey] as? UInt
+            guard raw == AVAudioSession.InterruptionType.began.rawValue else { return }
+            MainActor.assumeIsolated { self?.onInterruption?() }
+        })
+    }
 
     private func activateSession() throws {
         let session = AVAudioSession.sharedInstance()
@@ -257,13 +328,19 @@ final class AudioIO {
         input = engine
     }
 
-    /// Stops the microphone and returns what it heard, at 16 kHz.
-    func stopListening() -> [Float] {
-        guard let engine = input else { return [] }
+    /// Stops the microphone and returns what it heard at 16 kHz, trimmed to the speech, and the silence
+    /// since the speech ended.
+    func stopListening() -> (samples: [Float], trailingSilence: Double) {
+        guard let engine = input else { return ([], 0) }
         engine.inputNode.removeTap(onBus: 0)
         engine.stop()
         input = nil
         return capture.finish()
+    }
+
+    /// Stops the microphone and forgets what it heard.
+    func cancelListening() {
+        _ = stopListening()
     }
 
     /// Queues 24 kHz samples to be heard after anything already queued.
@@ -316,10 +393,16 @@ final class AudioIO {
 /// Cuts a reply into sentences as it is written, so that the voice can start on the first one.
 struct SentenceSplitter {
     private var taken = 0
+    private var emitted = 0
     /// Longer stretches without an end mark are cut at a comma or a space.
     static let longest = 220
+    /// The first piece of a reply is cut at a comma once it is this long, so the voice starts sooner.
+    static let firstPiece = 24
 
-    mutating func reset() { taken = 0 }
+    mutating func reset() {
+        taken = 0
+        emitted = 0
+    }
 
     /// The sentences completed since the last call. With `final`, the rest of the text as well.
     mutating func take(from text: String, final: Bool) -> [String] {
@@ -342,6 +425,9 @@ struct SentenceSplitter {
                     end = next
                 }
                 index = next - 1
+            } else if character == ",", emitted == 0, result.isEmpty, index - start >= Self.firstPiece,
+                      index + 1 < characters.count, characters[index + 1].isWhitespace {
+                end = index + 1
             } else if index - start >= Self.longest {
                 let window = characters[start...index]
                 if let cut = window.lastIndex(where: { $0 == "," }) ?? window.lastIndex(where: { $0 == " " }), cut > start {
@@ -361,6 +447,7 @@ struct SentenceSplitter {
             start = characters.count
         }
         taken = start
+        emitted += result.count
         return result
     }
 

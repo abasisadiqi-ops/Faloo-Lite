@@ -35,6 +35,26 @@ struct ReplyStats: Sendable {
     var firstTokenMilliseconds: Double
     var generatedTokens: Int
     var tokensPerSecond: Double
+    /// The learner spoke before the reply was finished, so it was cut off.
+    var stopped: Bool
+}
+
+/// Set from outside the engine to end the reply being written; read between tokens.
+final class StopSignal: @unchecked Sendable {
+    private let lock = NSLock()
+    private var value = false
+
+    var isSet: Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        return value
+    }
+
+    func set(_ newValue: Bool) {
+        lock.lock()
+        value = newValue
+        lock.unlock()
+    }
 }
 
 struct ChatTurn: Sendable, Equatable {
@@ -84,6 +104,7 @@ actor LlamaEngine {
     private var cachedTurns: [ChatTurn] = []
     /// Tokens that close the last reply; they are read at the start of the next turn.
     private var pendingTail: [llama_token] = []
+    private nonisolated let stopSignal = StopSignal()
 
     private static let chunk = 512
     private static let contextLength: UInt32 = 4096
@@ -222,10 +243,17 @@ actor LlamaEngine {
     // MARK: Conversation
 
     nonisolated func reply(system: String, turns: [ChatTurn]) -> AsyncStream<ReplyEvent> {
-        AsyncStream { continuation in
+        stopSignal.set(false)
+        return AsyncStream { continuation in
             let task = Task { await self.generate(system: system, turns: turns, into: continuation) }
             continuation.onTermination = { _ in task.cancel() }
         }
+    }
+
+    /// Ends the reply being written after the current token. What was written stays in the
+    /// conversation and in the model's memory, so the next turn continues from it.
+    nonisolated func stopReply() {
+        stopSignal.set(true)
     }
 
     private func generate(system: String, turns: [ChatTurn], into continuation: AsyncStream<ReplyEvent>.Continuation) {
@@ -270,7 +298,7 @@ actor LlamaEngine {
             var pending: [UInt8] = []
             var raw = ""
 
-            while generated < Self.maxReplyTokens && !Task.isCancelled {
+            while generated < Self.maxReplyTokens && !Task.isCancelled && !stopSignal.isSet {
                 let token = llama_sampler_sample(sampler, context, -1)
                 if llama_vocab_is_eog(vocab, token) { break }
                 generated += 1
@@ -309,7 +337,8 @@ actor LlamaEngine {
                 reusedTokens: reused,
                 firstTokenMilliseconds: (first - start).milliseconds,
                 generatedTokens: generated,
-                tokensPerSecond: speaking > 0 ? Double(max(generated - 1, 0)) / (speaking / 1000) : 0)))
+                tokensPerSecond: speaking > 0 ? Double(max(generated - 1, 0)) / (speaking / 1000) : 0,
+                stopped: stopSignal.isSet)))
         } catch {
             forgetConversation()
             continuation.yield(.failed(error.localizedDescription))
