@@ -39,4 +39,5 @@ targets:
         CODE_SIGNING_ALLOWED: "NO"
         SWIFT_OBJC_BRIDGING_HEADER: Sources/FalooLite/FalooLite-Bridging-Header.h
         HEADER_SEARCH_PATHS: $(SRCROOT)/Frameworks/onnxruntime/Headers
-        OTHER_LDFLAGS: -lc++
+        # ONNX Runtime's static library needs the C++ library, zlib and SQLite from the system.
+        OTHER_LDFLAGS: -lc++ -lz -lsqlite3
