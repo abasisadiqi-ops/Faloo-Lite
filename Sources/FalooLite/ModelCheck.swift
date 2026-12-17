@@ -7,31 +7,6 @@ import UIKit
 @MainActor
 @Observable
 final class ModelCheck {
-    enum TalkStyle: String, CaseIterable, Identifiable {
-        /// Open space and one horizon line; a quiet living vessel responds to voice.
-        case horizon
-        /// Monochrome precision acoustic instrument with a radial iris meter.
-        case instrument
-        /// Three soft tonal strata with prominent synced spoken text at centre.
-        case strata
-
-        var id: String { rawValue }
-        var title: String {
-            switch self {
-            case .horizon: return "Horizon"
-            case .instrument: return "Instrument"
-            case .strata: return "Strata"
-            }
-        }
-        var summary: String {
-            switch self {
-            case .horizon: return "Open stillness, horizon line, breathing form"
-            case .instrument: return "Tactile acoustic instrument, radial iris"
-            case .strata: return "Three soft strata, prominent live text"
-            }
-        }
-    }
-
     enum TalkMode: String, CaseIterable, Identifiable {
         /// Hold the microphone while speaking.
         case hold
@@ -93,6 +68,7 @@ final class ModelCheck {
     let engine = LlamaEngine()
     let personas = PersonaStore()
     let profiles = ProfileStore()
+    let lexicon = LookupStore()
     var useGPU = true
     private(set) var loadedFile: String?
     private(set) var loadedSHA256: String?
@@ -135,10 +111,8 @@ final class ModelCheck {
     /// In the pause mode: keep the microphone on beside the voice, with echo cancellation, so that the
     /// learner can talk over the partner.
     var talkOverVoice: Bool
-    /// Keep spoken replies to one or two short sentences (~96 tokens); memory notes stay uncapped.
+    /// Optional shorter spoken replies (~2 sentences); off by default so replies sound natural.
     var conciseReplies: Bool
-    /// Which of the three voice-first Talk directions is shown.
-    var talkStyle: TalkStyle
     /// Set once the app has attempted its initial auto-load of already-downloaded models.
     private var didAutoLoad = false
 
@@ -206,8 +180,13 @@ final class ModelCheck {
         keepListening = saved.object(forKey: "speech.keepListening") as? Bool ?? true
         reviewBeforeSending = saved.object(forKey: "speech.review") as? Bool ?? false
         talkOverVoice = saved.object(forKey: "speech.talkOver") as? Bool ?? true
-        conciseReplies = saved.object(forKey: "chat.concise") as? Bool ?? true
-        talkStyle = TalkStyle(rawValue: saved.string(forKey: "ui.talkStyle") ?? "") ?? .horizon
+        var concise = saved.object(forKey: "chat.concise") as? Bool ?? false
+        if !saved.bool(forKey: "chat.conciseMigratedV6") {
+            concise = false
+            saved.set(false, forKey: "chat.concise")
+            saved.set(true, forKey: "chat.conciseMigratedV6")
+        }
+        conciseReplies = concise
         refreshMemory()
         audio.onInterruption = { [weak self] in self?.pauseTalk() }
     }
@@ -243,7 +222,6 @@ final class ModelCheck {
         defaults.set(reviewBeforeSending, forKey: "speech.review")
         defaults.set(talkOverVoice, forKey: "speech.talkOver")
         defaults.set(conciseReplies, forKey: "chat.concise")
-        defaults.set(talkStyle.rawValue, forKey: "ui.talkStyle")
         if !usesDuplex && audio.isDuplex {
             cancelListening()
             audio.stopDuplex()
@@ -283,6 +261,31 @@ final class ModelCheck {
         await loadSpeech(
             recogniserFile: store.isReady(ModelCatalog.recogniser) ? store.url(for: ModelCatalog.recogniser.fileName) : nil,
             voiceFile: store.isReady(ModelCatalog.voice) ? store.url(for: ModelCatalog.voice.fileName) : nil)
+    }
+
+    /// Routes an imported `.json` file to either Personas or Offline Lexicon based on its `schema` field.
+    @discardableResult
+    func importJSON(from url: URL) -> String? {
+        let access = url.startAccessingSecurityScopedResource()
+        defer { if access { url.stopAccessingSecurityScopedResource() } }
+        let schema: String?
+        do {
+            struct Header: Decodable { let schema: String }
+            let data = try Data(contentsOf: url)
+            schema = try JSONDecoder().decode(Header.self, from: data).schema
+        } catch {
+            return "Could not read JSON file: \(error.localizedDescription)"
+        }
+        switch schema {
+        case PersonaFile.schema:
+            personas.importFile(from: url)
+            return personas.error
+        case LexiconFile.schema:
+            lexicon.importFile(from: url)
+            return lexicon.error
+        default:
+            return "Unrecognised JSON schema \"\(schema ?? "none")\". Expected \(PersonaFile.schema) or \(LexiconFile.schema)."
+        }
     }
 
     // MARK: The language model
@@ -370,7 +373,7 @@ final class ModelCheck {
         if usesDuplex && keepListening && talkVisible && audio.isDuplex {
             Task { await self.startListening(interrupt: false) }
         }
-        let tokenCap = conciseReplies ? 96 : 256
+        let tokenCap = conciseReplies ? 112 : 192
         let sentenceCap: Int? = conciseReplies ? 2 : nil
         for await event in engine.reply(system: instructions, turns: turns, maxTokens: tokenCap, maxSentences: sentenceCap) {
             switch event {
@@ -883,7 +886,8 @@ final class ModelCheck {
         results["conversation"] = [
             "turns": messages.count,
             "concise_replies": conciseReplies,
-            "talk_style": talkStyle.rawValue,
+            "talk_style": "strata",
+            "lexicon_entries": lexicon.entryCount,
             "replies_cut_off": replies.filter(\.cutOff).count,
             "first_token_ms": replies.compactMap { $0.stats.map { rounded($0.firstTokenMilliseconds) } },
             "reused_tokens": replies.compactMap { $0.stats?.reusedTokens },

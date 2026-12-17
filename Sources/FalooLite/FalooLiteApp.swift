@@ -1,27 +1,14 @@
 import SwiftUI
 
-enum AppTab: Hashable {
-    case talk
-    case lab
-}
-
 @main
 struct FalooLiteApp: App {
     @State private var store = ModelStore()
     @State private var check = ModelCheck()
-    @State private var selectedTab: AppTab = .talk
 
     var body: some Scene {
         WindowGroup {
-            TabView(selection: $selectedTab) {
-                TalkView(store: store, check: check, openLab: { selectedTab = .lab })
-                    .tabItem { Label("Talk", systemImage: "waveform") }
-                    .tag(AppTab.talk)
-                ModelCheckView(store: store, check: check)
-                    .tabItem { Label("Lab", systemImage: "slider.horizontal.3") }
-                    .tag(AppTab.lab)
-            }
-            .fontDesign(.rounded)
+            StrataTalkView(store: store, check: check)
+                .fontDesign(.rounded)
         }
     }
 }

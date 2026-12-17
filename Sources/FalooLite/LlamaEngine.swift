@@ -343,10 +343,20 @@ actor LlamaEngine {
                     break
                 }
                 let shown = Self.visible(raw)
-                if let cap = maxSentences, let capped = Self.trimToSentences(shown, limit: cap) {
+                let withBreak = raw.hasSuffix("\n") ? shown + "\n" : shown
+                if let cap = maxSentences, let capped = Self.trimToSentences(withBreak, limit: cap) {
                     raw = capped
                     trimmedAtSentenceCap = true
                     continuation.yield(.text(capped))
+                    break
+                }
+                // Even without a fixed sentence cap, end cleanly at a sentence boundary once near maxTokens
+                // so natural replies never stop mid-word.
+                if maxSentences == nil && generated >= max(maxTokens - 32, 32),
+                   let naturalEnd = Self.endsCleanly(withBreak) {
+                    raw = naturalEnd
+                    trimmedAtSentenceCap = true
+                    continuation.yield(.text(naturalEnd))
                     break
                 }
                 continuation.yield(.text(shown))
@@ -357,7 +367,10 @@ actor LlamaEngine {
             let reply = Self.visible(raw)
             continuation.yield(.text(reply))
             // Keep KV cache only when the cached tokens match the visible reply text cleanly.
-            let rawWasClean = !trimmedAtSentenceCap && !raw.contains("<think>") && !raw.contains("</think>")
+            let rawWasClean = !trimmedAtSentenceCap
+                && !raw.contains("<think>")
+                && !raw.contains("</think>")
+                && reply == raw.trimmingCharacters(in: .whitespacesAndNewlines)
             if !Task.isCancelled && rawWasClean {
                 cachedSystem = system
                 // The full history, as the caller sends it: when the oldest turns were trimmed, the memory
@@ -385,7 +398,8 @@ actor LlamaEngine {
     }
 
     /// Returns the text trimmed to `limit` completed sentences once the model finishes that many,
-    /// or nil while the reply is still within the sentence budget.
+    /// counting both sentence-ending punctuation and completed newline clauses so list outputs cannot
+    /// bypass the cap.
     private static func trimToSentences(_ text: String, limit: Int) -> String? {
         guard limit > 0 else { return nil }
         let chars = Array(text)
@@ -396,11 +410,15 @@ actor LlamaEngine {
             let c = chars[index]
             if c.isLetter {
                 lastLetter = true
+            } else if c == "\n", lastLetter {
+                sentences += 1
+                if sentences >= limit {
+                    return String(chars[..<index]).trimmingCharacters(in: .whitespacesAndNewlines)
+                }
+                lastLetter = false
             } else if ".?!\u{2026}".contains(c), lastLetter {
                 var end = index + 1
                 while end < chars.count, ".?!\u{2026}\"'\u{BB}\u{201D})".contains(chars[end]) { end += 1 }
-                // Wait for whitespace or another character after `.` so decimals/ellipses do not trigger early,
-                // unless `?`, `!`, or `…` clearly ends the sentence once enough text has appeared.
                 let confirmed = end < chars.count
                     ? chars[end].isWhitespace
                     : (c != "." && end >= 12)
@@ -415,6 +433,23 @@ actor LlamaEngine {
                 continue
             }
             index += 1
+        }
+        return nil
+    }
+
+    /// Returns trimmed text if it already ends cleanly at sentence-ending punctuation or a newline.
+    private static func endsCleanly(_ text: String) -> String? {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.count >= 20, let last = trimmed.last else { return nil }
+        if ".?!\u{2026}\"'\u{BB}\u{201D})".contains(last) {
+            // Confirm there is sentence-ending punctuation near the tail (not just a lone quote).
+            let tail = trimmed.suffix(2)
+            if tail.contains(where: { ".?!\u{2026}".contains($0) }) {
+                return trimmed
+            }
+        }
+        if text.hasSuffix("\n") {
+            return trimmed
         }
         return nil
     }
@@ -446,7 +481,7 @@ actor LlamaEngine {
         return text
     }
 
-    /// The reply without any thinking block the model may still produce.
+    /// The reply without any thinking block or stray markdown list formatting the model may produce.
     private static func visible(_ raw: String) -> String {
         var text = raw
         while let open = text.range(of: "<think>") {
@@ -456,7 +491,21 @@ actor LlamaEngine {
                 text.removeSubrange(open.lowerBound..<text.endIndex)
             }
         }
-        return text.trimmingCharacters(in: .whitespacesAndNewlines)
+        text = text.replacingOccurrences(of: "**", with: "")
+        let cleanedLines = text
+            .components(separatedBy: .newlines)
+            .map { line -> String in
+                var s = line.trimmingCharacters(in: .whitespaces)
+                for prefix in ["### ", "## ", "# ", "- ", "* ", "• "] {
+                    if s.hasPrefix(prefix) {
+                        s = String(s.dropFirst(prefix.count)).trimmingCharacters(in: .whitespaces)
+                        break
+                    }
+                }
+                return s
+            }
+            .filter { !$0.isEmpty }
+        return cleanedLines.joined(separator: "\n").trimmingCharacters(in: .whitespacesAndNewlines)
     }
 
     // MARK: llama.cpp helpers

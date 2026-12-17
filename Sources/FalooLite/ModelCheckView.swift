@@ -5,6 +5,7 @@ import UniformTypeIdentifiers
 struct ModelCheckView: View {
     let store: ModelStore
     @Bindable var check: ModelCheck
+    var onDismiss: (() -> Void)? = nil
     @State private var selected: String?
     @State private var importing = false
     @State private var copied = false
@@ -109,6 +110,22 @@ struct ModelCheckView: View {
                 }
 
                 Section {
+                    if check.lexicon.isLoaded {
+                        LabeledContent("Loaded", value: check.lexicon.lexiconName ?? "Imported lexicon")
+                        LabeledContent("Entries", value: "\(check.lexicon.entryCount)")
+                        Button("Clear lexicon", role: .destructive) { check.lexicon.clear() }
+                    }
+                    Button("Import offline lexicon…") { importing = true }
+                    if let problem = check.lexicon.error {
+                        Text(problem).foregroundStyle(.red)
+                    }
+                } header: {
+                    Text("Offline lookup")
+                } footer: {
+                    Text("Import a private lexicon file (faloo-lite-lexicon-v1) to enable tap-word glosses and pronunciation notes while talking.")
+                }
+
+                Section {
                     ForEach(store.speechItems) { item in
                         ModelRow(item: item, store: store, check: check, selected: false)
                             .swipeActions {
@@ -131,11 +148,6 @@ struct ModelCheckView: View {
                         Toggle("Talk over the voice", isOn: $check.talkOverVoice)
                     }
                     Toggle("Short spoken replies", isOn: $check.conciseReplies)
-                    Picker("Talk direction", selection: $check.talkStyle) {
-                        ForEach(ModelCheck.TalkStyle.allCases) { style in
-                            Text(style.title).tag(style)
-                        }
-                    }
                     Toggle("Check what was heard before sending", isOn: $check.reviewBeforeSending)
                     Toggle("Read replies aloud", isOn: $check.speakReplies)
                     VStack(alignment: .leading) {
@@ -240,17 +252,24 @@ struct ModelCheckView: View {
                 }
             }
             .navigationTitle("Lab")
+            .toolbar {
+                if let onDismiss {
+                    ToolbarItem(placement: .topBarTrailing) {
+                        Button("Done", action: onDismiss)
+                    }
+                }
+            }
             .fileImporter(isPresented: $importing, allowedContentTypes: [.data]) { result in
                 guard case .success(let url) = result else { return }
                 importError = nil
                 let ext = url.pathExtension.lowercased()
-                // One importer for both kinds of file, told apart by extension.
+                // One importer for models, persona sheets, and offline lexicons.
                 if ext == "json" {
-                    check.personas.importFile(from: url)
+                    importError = check.importJSON(from: url)
                 } else if ext == "gguf" {
                     Task { await store.importFile(from: url) }
                 } else {
-                    importError = "Choose a .gguf language model or a .json persona file."
+                    importError = "Choose a .gguf language model, persona sheet (.json), or lexicon (.json)."
                 }
             }
             .navigationDestination(item: $editing) { id in
@@ -267,7 +286,6 @@ struct ModelCheckView: View {
             .onChange(of: check.keepListening) { check.saveSettings() }
             .onChange(of: check.reviewBeforeSending) { check.saveSettings() }
             .onChange(of: check.conciseReplies) { check.saveSettings() }
-            .onChange(of: check.talkStyle) { check.saveSettings() }
             .task {
                 while !Task.isCancelled {
                     check.refreshMemory()
